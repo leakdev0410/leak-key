@@ -5,6 +5,7 @@ use crate::startup::{is_startup_enabled, set_startup_enabled};
 use crate::state::AppState;
 use config::AppPolicy;
 use engine_core::{InputMethod, ToneRule};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -24,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, RegisterWindowMessageW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
@@ -54,6 +55,8 @@ const CMD_EXIT: usize = 1099;
 
 static TRAY_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static ICONS: OnceLock<(HICON, HICON)> = OnceLock::new();
+/// Id of the broadcast message Explorer sends after it (re)starts and the taskbar is rebuilt.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub fn run_tray_loop(state: Arc<AppState>, open_ui_on_start: bool) {
     let _ = TRAY_STATE.set(state.clone());
@@ -103,16 +106,33 @@ pub fn run_tray_loop(state: Arc<AppState>, open_ui_on_start: bool) {
         let icon_off = create_badge_icon(false);
         let _ = ICONS.set((icon_on, icon_off));
 
-        // Register zero-overhead global hotkeys: Alt+Z (toggle) and Ctrl+Alt+Z (auto-list)
-        RegisterHotKey(hwnd, HOTKEY_TOGGLE_SESSION, MOD_ALT | MOD_NOREPEAT, b'Z' as u32);
-        RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE_AUTO_APP,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            b'Z' as u32,
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide_z("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
         );
 
+        // Zero-overhead global hotkeys: Alt+Z (toggle) and Ctrl+Alt+Z (auto-list).
+        // They can be disabled with `hotkeys_enabled = false` in config.toml when they clash.
+        let hotkeys_enabled = state.config.read().map(|c| c.hotkeys_enabled).unwrap_or(true);
+        let mut hotkey_warning: Option<&str> = None;
+        if hotkeys_enabled {
+            let ok_toggle =
+                RegisterHotKey(hwnd, HOTKEY_TOGGLE_SESSION, MOD_ALT | MOD_NOREPEAT, b'Z' as u32) != 0;
+            let ok_auto = RegisterHotKey(
+                hwnd,
+                HOTKEY_TOGGLE_AUTO_APP,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                b'Z' as u32,
+            ) != 0;
+            if !ok_toggle || !ok_auto {
+                hotkey_warning = Some("Không đăng ký được Alt+Z / Ctrl+Alt+Z (đã bị app khác dùng). Dùng menu khay hoặc đặt hotkeys_enabled = false.");
+            }
+        }
+
         add_tray_icon(hwnd, &state);
+        if let Some(msg) = hotkey_warning {
+            update_tray_icon(hwnd, &state, Some(msg));
+        }
         SetTimer(hwnd, TIMER_FG_SYNC, 350, None);
         if open_ui_on_start {
             open_or_focus_window(state.clone());
@@ -147,6 +167,15 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Explorer restarted: the tray icon vanished with the old taskbar, so add it again.
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        if let Some(state) = TRAY_STATE.get() {
+            add_tray_icon(hwnd, state);
+        }
+        return 0;
+    }
+
     match msg {
         WM_APP_TRAY_REFRESH => {
             if let Some(state) = TRAY_STATE.get() {
@@ -262,9 +291,11 @@ fn toggle_auto_app_for_current(hwnd: HWND, state: &AppState) {
 
 unsafe fn handle_menu_command(hwnd: HWND, state: &AppState, cmd: usize) {
     match cmd {
-        CMD_OPEN_UI => open_or_focus_window(TRAY_STATE.get().cloned().unwrap_or_else(|| {
-            unreachable!()
-        })),
+        CMD_OPEN_UI => {
+            if let Some(shared) = TRAY_STATE.get().cloned() {
+                open_or_focus_window(shared);
+            }
+        }
         CMD_TOGGLE_SESSION => toggle_session_for_current(hwnd, state),
         CMD_TOGGLE_AUTO_APP => toggle_auto_app_for_current(hwnd, state),
         CMD_METHOD_SIMPLE_TELEX => set_input_method(state, InputMethod::SimpleTelex),
@@ -293,16 +324,23 @@ unsafe fn handle_menu_command(hwnd: HWND, state: &AppState, cmd: usize) {
             );
         }
         CMD_RELOAD_CONFIG => {
-            if let Ok(new_cfg) = state.load_config() {
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = new_cfg;
+            match state.load_config() {
+                Ok(new_cfg) => {
+                    if let Ok(mut guard) = state.config.write() {
+                        *guard = new_cfg;
+                    }
+                    if let Ok(mut map) = state.session_overrides.write() {
+                        map.clear();
+                    }
+                    post_hook_command(state, WM_APP_UPDATE_CONFIG, 0);
+                    refresh_policy_for_current(state);
+                    update_tray_icon(hwnd, state, Some("Đã tải lại config.toml"));
                 }
-                if let Ok(mut map) = state.session_overrides.write() {
-                    map.clear();
-                }
-                post_hook_command(state, WM_APP_UPDATE_CONFIG, 0);
-                refresh_policy_for_current(state);
-                update_tray_icon(hwnd, state, Some("Đã tải lại config.toml"));
+                Err(_) => update_tray_icon(
+                    hwnd,
+                    state,
+                    Some("config.toml có lỗi cú pháp, giữ nguyên cấu hình đang dùng"),
+                ),
             }
         }
         CMD_TOGGLE_STARTUP => {

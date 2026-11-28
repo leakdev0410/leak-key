@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, SendInput, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9,
     VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
@@ -19,7 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
     LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -348,7 +349,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
     let caps = (GetKeyState(VK_CAPITAL as i32) & 1) != 0;
 
-    let Some(ch) = vk_to_ascii(vk_u16, shift, caps) else {
+    let Some(ch) = translate_key(vk_u16, kb.scanCode, shift, caps) else {
         // Non-character key (Shift, CapsLock, F1-F12, etc.): ignore modifier keys themselves.
         if !is_modifier_vk(vk_u16) {
             ENGINE.with(|e| e.borrow_mut().reset_word());
@@ -450,6 +451,49 @@ const fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
 
 fn is_modifier_vk(vk: u16) -> bool {
     matches!(vk, 0x10..=0x14 | 0xA0..=0xA5 | 0x5B | 0x5C)
+}
+
+const LANG_EN_US: usize = 0x0409;
+
+/// Maps a key press to the ASCII character it produces. The US layout (the common case) uses a
+/// static table; any other layout is asked from Windows, so `Shift+2`, `;`, `-` etc. come out as
+/// what the user actually sees on screen. Non-ASCII results (accented keys) are not typed through
+/// the engine, and dead keys are left untouched (flag 0x4 keeps the keyboard state unchanged).
+unsafe fn translate_key(vk: u16, scan: u32, shift: bool, caps: bool) -> Option<char> {
+    let fixed_position = vk == VK_SPACE || (VK_NUMPAD0..=VK_NUMPAD9).contains(&vk);
+    let fg = GetForegroundWindow();
+    let thread = if fg != 0 {
+        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+    } else {
+        0
+    };
+    let layout = GetKeyboardLayout(thread);
+    if fixed_position || layout == 0 || (layout as usize & 0xFFFF) == LANG_EN_US {
+        return vk_to_ascii(vk, shift, caps);
+    }
+
+    let mut state = [0u8; 256];
+    if shift {
+        state[VK_SHIFT as usize] = 0x80;
+    }
+    if caps {
+        state[VK_CAPITAL as usize] = 0x01;
+    }
+    let mut buf = [0u16; 4];
+    let n = ToUnicodeEx(
+        vk as u32,
+        scan,
+        state.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as i32,
+        0x4,
+        layout,
+    );
+    if n == 1 && buf[0] < 0x80 {
+        char::from_u32(buf[0] as u32)
+    } else {
+        None
+    }
 }
 
 fn vk_to_ascii(vk: u16, shift: bool, caps: bool) -> Option<char> {

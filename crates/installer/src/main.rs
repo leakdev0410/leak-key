@@ -313,7 +313,17 @@ fn main() {
         i += 1;
     }
 
-    let install_dir = dir_override.unwrap_or_else(default_install_dir);
+    // When run as the installed `uninstall.exe`, its own folder is the install dir, even if the
+    // app was installed somewhere other than the default location.
+    let own_dir = std::env::current_exe().ok().and_then(|exe| {
+        let is_uninstaller = exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe"));
+        exe.parent().filter(|_| is_uninstaller).map(PathBuf::from)
+    });
+    let install_dir = dir_override
+        .or(own_dir)
+        .unwrap_or_else(default_install_dir);
     if cli_uninstall {
         let _ = uninstall(&install_dir, true);
         return;

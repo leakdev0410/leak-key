@@ -36,6 +36,9 @@ pub struct Config {
     pub flip_key_rshift: bool,
     #[serde(default = "default_true")]
     pub fix_autocomplete: bool,
+    /// Register the global `Alt+Z` / `Ctrl+Alt+Z` hotkeys (takes effect on restart).
+    #[serde(default = "default_true")]
+    pub hotkeys_enabled: bool,
     #[serde(default)]
     pub ui_dark_mode: Option<bool>,
     #[serde(default)]
@@ -56,6 +59,7 @@ impl Default for Config {
             auto_restore_st_words: true,
             flip_key_rshift: true,
             fix_autocomplete: true,
+            hotkeys_enabled: true,
             ui_dark_mode: None,
             always_vietnamese: Vec::new(),
             always_english: Vec::new(),
@@ -88,13 +92,32 @@ impl Config {
     }
 
     pub fn load_or_create() -> Result<Self> {
-        let path = Self::config_path();
+        Self::load_or_create_at(&Self::config_path())
+    }
+
+    pub fn load_or_create_at(path: &PathBuf) -> Result<Self> {
         if !path.exists() {
             let cfg = Self::default();
-            cfg.save()?;
+            cfg.save_to(path)?;
             return Ok(cfg);
         }
-        Self::load_from(&path)
+        match Self::load_from(path) {
+            Ok(cfg) => Ok(cfg),
+            Err(err) => {
+                // Never lose a hand-edited file: keep a copy before falling back to defaults,
+                // so a later save cannot silently destroy it.
+                let backup = Self::backup_path(path);
+                let _ = fs::copy(path, &backup);
+                eprintln!("leak-key: {err:#}; using defaults, original kept at {}", backup.display());
+                Ok(Self::default())
+            }
+        }
+    }
+
+    pub fn backup_path(path: &std::path::Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".bak");
+        path.with_file_name(name)
     }
 
     pub fn load_from(path: &PathBuf) -> Result<Self> {
@@ -123,8 +146,15 @@ impl Config {
                       # default_policy: \"off\" (0ms games/unknown apps), \"bilingual\", or \"vietnamese\"\n\
                       # input_method: \"simple_telex\", \"telex\", or \"vni\"\n\
                       # tone_rule: \"modern\" (hòa, thủy) or \"classic\" (hoà, thuỷ)\n\n";
-        fs::write(path, format!("{header}{body}"))
-            .with_context(|| format!("Failed to write config to {}", path.display()))?;
+        // Write to a sibling temp file and rename over the target, so a crash or power loss
+        // mid-write cannot leave a truncated config.toml.
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, format!("{header}{body}"))
+            .with_context(|| format!("Failed to write config to {}", tmp.display()))?;
+        fs::rename(&tmp, path).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace config at {}", path.display())
+        })?;
         Ok(())
     }
 
@@ -227,6 +257,27 @@ mod tests {
         assert_eq!(cfg.policy_for("VALORANT-Win64-Shipping.exe"), AppPolicy::Off);
         assert_eq!(cfg.policy_for("cs2.exe"), AppPolicy::Off);
         assert_eq!(cfg.policy_for("WindowsTerminal.exe"), AppPolicy::Off);
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_not_lost() {
+        let dir = std::env::temp_dir().join("leak_key_test_broken_cfg");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "default_policy = [oops").unwrap();
+
+        let loaded = Config::load_or_create_at(&path).unwrap();
+        assert_eq!(loaded.default_policy, AppPolicy::Off);
+        let backup = Config::backup_path(&path);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "default_policy = [oops");
+
+        // Saving afterwards must replace the file atomically and leave no temp file behind.
+        Config::default().save_to(&path).unwrap();
+        assert!(Config::load_from(&path).is_ok());
+        assert!(!path.with_extension("toml.tmp").exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "default_policy = [oops");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

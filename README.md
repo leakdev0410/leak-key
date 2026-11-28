@@ -61,10 +61,11 @@ Tổng khoảng 1,7 µs mỗi phím. **Chưa đo:** độ trễ hệ điều hà
 
 ## Giới hạn đã biết
 
-- Ánh xạ phím giả định bố cục bàn phím US.
-- `Alt+Z` là phím tắt toàn cục, có thể tranh với phím tắt của app khác (ví dụ VS Code).
-- Nếu `explorer.exe` khởi động lại, icon khay hệ thống không tự hiện lại; thoát và mở lại leak-key.
-- Lỗi cú pháp trong `config.toml` làm app dùng cấu hình mặc định; lần lưu sau sẽ ghi đè file.
+- `Alt+Z` và `Ctrl+Alt+Z` là phím tắt toàn cục nên có thể tranh với app khác (ví dụ VS Code). Nếu đăng ký thất bại, khay hệ thống sẽ báo; đặt `hotkeys_enabled = false` trong `config.toml` để tắt (có hiệu lực khi mở lại app).
+- Với bố cục bàn phím không phải US, phím ra ký tự không phải ASCII (ví dụ `é` trên AZERTY) không đi qua bộ gõ.
+- Khi bật "sửa autocomplete", mỗi lần viết lại chữ có chèn rồi xóa một ký tự U+202F. Nếu ô nhập đã đầy giới hạn độ dài, ký tự này không chèn được và có thể mất một ký tự thật. Tắt bằng `fix_autocomplete = false`.
+- Nếu Windows tự gỡ hook vì xử lý quá lâu, app chỉ gắn lại hook khi bạn chuyển app hoặc đổi màn hình.
+- `config.toml` có lỗi cú pháp thì app dùng cấu hình mặc định và giữ bản gốc ở `config.toml.bak`.
 - Bản build chưa ký số nên có thể bị SmartScreen hoặc antivirus cảnh báo.
 - Script `build-release.ps1` cần chạy bằng PowerShell 7 (`pwsh`); trên Windows PowerShell 5.1 stderr của cargo bị coi là lỗi. Script dùng `--offline`, nên cần tải sẵn các crate.
 

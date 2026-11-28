@@ -62,8 +62,17 @@ pub fn is_installed(dir: &Path) -> bool {
     dir.join("leak-key.exe").exists()
 }
 
+/// Full path of a Windows system tool. A bare name would be looked up in the installer's own
+/// folder first (often Downloads), letting a planted `taskkill.exe` or `powershell.exe` run.
+fn system_tool(relative: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(relative)
+}
+
 pub fn stop_running_app() {
-    let _ = Command::new("taskkill.exe")
+    let _ = Command::new(system_tool("taskkill.exe"))
         .args(["/F", "/IM", "leak-key.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -89,7 +98,8 @@ pub fn install(opts: &InstallOptions, payload: &[u8], register_system: bool) -> 
     let uninst_path = opts.install_dir.join("uninstall.exe");
     if let Ok(self_exe) = std::env::current_exe() {
         if self_exe != uninst_path {
-            let _ = fs::copy(&self_exe, &uninst_path);
+            fs::copy(&self_exe, &uninst_path)
+                .with_context(|| format!("Khong tao duoc {}", uninst_path.display()))?;
         }
     }
 
@@ -146,7 +156,7 @@ pub fn uninstall(install_dir: &Path, clean_system: bool) -> Result<()> {
         if let Ok(self_exe) = std::env::current_exe() {
             if self_exe == uninst {
                 let dir_q = install_dir.display().to_string().replace('"', "");
-                let _ = Command::new("cmd.exe")
+                let _ = Command::new(system_tool("cmd.exe"))
                     .args([
                         "/C",
                         &format!(
@@ -192,7 +202,7 @@ fn create_shortcut(lnk: &Path, target: &Path, work_dir: &Path, desc: &str) -> Re
         esc(&target.to_string_lossy()),
         esc(desc),
     );
-    let out = Command::new("powershell.exe")
+    let out = Command::new(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -275,7 +285,11 @@ fn register_uninstaller(
             return Err(anyhow!("RegCreateKeyExW Uninstall failed: {st}"));
         }
 
-        let uninst_cmd = format!("\"{}\" --uninstall", uninst_path.display());
+        let uninst_cmd = format!(
+            "\"{}\" --uninstall --dir \"{}\"",
+            uninst_path.display(),
+            install_dir.display()
+        );
         let icon_loc = format!("{},0", exe_path.display());
         let size_kb = ((payload_len / 1024).max(1)) as u32;
 
