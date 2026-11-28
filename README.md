@@ -89,3 +89,7 @@ cargo test --workspace --offline
 .\dist\leak-key-cli.exe --test "minhf ddang fix bug server bawngf rust"
 .\dist\leak-key-cli.exe --bench
 ```
+
+## Giấy phép
+
+Dự án được phát hành theo giấy phép [MIT](LICENSE).
