@@ -1,0 +1,1135 @@
+use crate::bilingual::{
+    is_always_english_override, is_context_english_ambiguous, is_english_st_word, ContextTracker,
+    TokenGuard,
+};
+use crate::phonotactics::{is_stop_coda, is_valid_coda, is_valid_onset_prefix, is_valid_syllable};
+use crate::vn_chars::{
+    ascii_to_base_vowel, compose_d, shape_allowed_for, BaseVowel, InputMethod, Tone, ToneRule,
+    VowelShape, VowelSlot,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineConfig {
+    pub method: InputMethod,
+    pub tone_rule: ToneRule,
+    pub bilingual_auto_restore: bool,
+    pub auto_restore_st_words: bool,
+    pub always_vietnamese: Vec<String>,
+    pub always_english: Vec<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            method: InputMethod::SimpleTelex,
+            tone_rule: ToneRule::Modern,
+            bilingual_auto_restore: true,
+            auto_restore_st_words: true,
+            always_vietnamese: Vec::new(),
+            always_english: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FlipSnapshot {
+    vi_form: String,
+    raw_form: String,
+    currently_raw: bool,
+    trailing_delim: Option<char>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOutput {
+    PassThrough,
+    Replace { backspaces: usize, text: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct Engine {
+    config: EngineConfig,
+    raw: Vec<char>,
+    displayed: String,
+    restored_raw: bool,
+    transformed: bool,
+    active_vi_candidate: Option<String>,
+    last_committed: Option<FlipSnapshot>,
+    token_guard: TokenGuard,
+    context: ContextTracker,
+
+    // Active syllable structure
+    onset: String,
+    onset_cases: Vec<bool>,
+    d_bar: bool,
+    vowels: Vec<VowelSlot>,
+    coda: String,
+    coda_cases: Vec<bool>,
+    tone: Tone,
+}
+
+impl Engine {
+    pub fn new(config: EngineConfig) -> Self {
+        Self {
+            config,
+            raw: Vec::with_capacity(32),
+            displayed: String::with_capacity(32),
+            restored_raw: false,
+            transformed: false,
+            active_vi_candidate: None,
+            last_committed: None,
+            token_guard: TokenGuard::default(),
+            context: ContextTracker::default(),
+            onset: String::with_capacity(8),
+            onset_cases: Vec::with_capacity(8),
+            d_bar: false,
+            vowels: Vec::with_capacity(4),
+            coda: String::with_capacity(4),
+            coda_cases: Vec::with_capacity(4),
+            tone: Tone::None,
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: EngineConfig) {
+        self.config = config;
+        self.reset_sentence();
+    }
+
+    /// Resets only the current word buffer (called on word boundaries).
+    pub fn reset_word(&mut self) {
+        self.raw.clear();
+        self.displayed.clear();
+        self.restored_raw = false;
+        self.transformed = false;
+        self.active_vi_candidate = None;
+        self.token_guard.reset();
+        self.clear_syllable();
+    }
+
+    /// Resets both current word buffer and sentence/context tracker (Enter, navigation, focus change).
+    pub fn reset_sentence(&mut self) {
+        self.reset_word();
+        self.last_committed = None;
+        self.context.reset();
+    }
+
+    fn clear_syllable(&mut self) {
+        self.onset.clear();
+        self.onset_cases.clear();
+        self.d_bar = false;
+        self.vowels.clear();
+        self.coda.clear();
+        self.coda_cases.clear();
+        self.tone = Tone::None;
+    }
+
+    pub fn handle_backspace(&mut self) {
+        self.last_committed = None;
+        if self.displayed.is_empty() {
+            self.reset_word();
+            return;
+        }
+        if self.restored_raw || self.token_guard.raw_mode {
+            self.raw.pop();
+            self.displayed.pop();
+            if self.displayed.is_empty() {
+                self.reset_word();
+            }
+            return;
+        }
+
+        if !self.coda.is_empty() {
+            self.coda.pop();
+            self.coda_cases.pop();
+        } else if !self.vowels.is_empty() {
+            let last_idx = self.vowels.len() - 1;
+            if self.tone_target_index() == Some(last_idx) {
+                self.tone = Tone::None;
+            }
+            self.vowels.pop();
+            if self.vowels.is_empty() && self.onset == "gi" {
+                self.onset.pop();
+                let i_upper = self.onset_cases.pop().unwrap_or(false);
+                self.vowels
+                    .push(VowelSlot::new(BaseVowel::I, VowelShape::Plain, i_upper));
+            }
+        } else if !self.onset.is_empty() {
+            self.onset.pop();
+            self.onset_cases.pop();
+            if self.onset.is_empty() {
+                self.d_bar = false;
+            }
+        }
+
+        self.displayed = self.render_syllable();
+        if self.displayed.is_empty() {
+            self.reset_word();
+            return;
+        }
+        self.raw = self.rebuild_raw_from_syllable();
+        let raw_str: String = self.raw.iter().collect();
+        self.transformed = self.displayed != raw_str;
+    }
+
+    fn rebuild_raw_from_syllable(&self) -> Vec<char> {
+        let mut raw = Vec::with_capacity(
+            self.onset.len() + self.vowels.len() * 2 + self.coda.len() + 2,
+        );
+        let is_vni = self.config.method == InputMethod::Vni;
+
+        for (i, ch) in self.onset.chars().enumerate() {
+            let is_upper = self.onset_cases.get(i).copied().unwrap_or(false);
+            raw.push(if is_upper {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            });
+            if i == 0 && ch == 'd' && self.d_bar {
+                raw.push(if is_vni { '9' } else { 'd' });
+            }
+        }
+
+        for (i, slot) in self.vowels.iter().enumerate() {
+            let base_lower = match slot.base {
+                BaseVowel::A => 'a',
+                BaseVowel::E => 'e',
+                BaseVowel::I => 'i',
+                BaseVowel::O => 'o',
+                BaseVowel::U => 'u',
+                BaseVowel::Y => 'y',
+            };
+            raw.push(if slot.is_upper {
+                base_lower.to_ascii_uppercase()
+            } else {
+                base_lower
+            });
+            if slot.shape != VowelShape::Plain {
+                let skip_u_horn_marker = !is_vni
+                    && slot.base == BaseVowel::U
+                    && slot.shape == VowelShape::Horn
+                    && self
+                        .vowels
+                        .get(i + 1)
+                        .is_some_and(|next| next.base == BaseVowel::O && next.shape == VowelShape::Horn);
+                if !skip_u_horn_marker {
+                    let marker = match (is_vni, slot.shape) {
+                        (true, VowelShape::Circumflex) => '6',
+                        (true, VowelShape::Horn) => '7',
+                        (true, VowelShape::Breve) => '8',
+                        (false, VowelShape::Circumflex) => base_lower,
+                        (false, VowelShape::Horn | VowelShape::Breve) => 'w',
+                        (_, VowelShape::Plain) => unreachable!(),
+                    };
+                    raw.push(marker);
+                }
+            }
+        }
+
+        for (i, ch) in self.coda.chars().enumerate() {
+            let is_upper = self.coda_cases.get(i).copied().unwrap_or(false);
+            raw.push(if is_upper {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            });
+        }
+
+        if self.tone != Tone::None {
+            let tone_ch = match (is_vni, self.tone) {
+                (true, Tone::Sac) => '1',
+                (true, Tone::Huyen) => '2',
+                (true, Tone::Hoi) => '3',
+                (true, Tone::Nga) => '4',
+                (true, Tone::Nang) => '5',
+                (false, Tone::Sac) => 's',
+                (false, Tone::Huyen) => 'f',
+                (false, Tone::Hoi) => 'r',
+                (false, Tone::Nga) => 'x',
+                (false, Tone::Nang) => 'j',
+                (_, Tone::None) => unreachable!(),
+            };
+            raw.push(tone_ch);
+        }
+
+        raw
+    }
+
+    /// Toggles the active word (mid-word) or the most recently committed word (right after
+    /// Space/punctuation) between its Vietnamese form and its raw English form (`sẽ` <-> `sex`).
+    pub fn flip_last_word(&mut self) -> KeyOutput {
+        if !self.raw.is_empty() {
+            let raw_str: String = self.raw.iter().collect();
+            if !self.restored_raw && self.displayed != raw_str {
+                let old = self.displayed.clone();
+                self.active_vi_candidate = Some(old.clone());
+                self.restored_raw = true;
+                self.transformed = false;
+                self.displayed = raw_str.clone();
+                return diff_replace(&old, &raw_str);
+            } else if self.restored_raw {
+                if let Some(vi) = self.active_vi_candidate.clone() {
+                    if vi != raw_str {
+                        let old = self.displayed.clone();
+                        self.restored_raw = false;
+                        self.transformed = true;
+                        self.displayed = vi.clone();
+                        return diff_replace(&old, &vi);
+                    }
+                }
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        if let Some(snap) = self.last_committed.as_mut() {
+            let mut old_full = if snap.currently_raw {
+                snap.raw_form.clone()
+            } else {
+                snap.vi_form.clone()
+            };
+            let mut new_full = if snap.currently_raw {
+                snap.vi_form.clone()
+            } else {
+                snap.raw_form.clone()
+            };
+            if let Some(d) = snap.trailing_delim {
+                old_full.push(d);
+                new_full.push(d);
+            }
+            snap.currently_raw = !snap.currently_raw;
+            if snap.currently_raw {
+                self.context.force_english();
+            } else {
+                self.context.reset();
+            }
+            return diff_replace(&old_full, &new_full);
+        }
+
+        KeyOutput::PassThrough
+    }
+
+    fn is_personal_vietnamese(&self, lower_raw: &str) -> bool {
+        self.config
+            .always_vietnamese
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(lower_raw))
+    }
+
+    fn is_personal_english(&self, lower_raw: &str) -> bool {
+        self.config
+            .always_english
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(lower_raw))
+    }
+
+    pub fn handle_delimiter(&mut self, ch: char) -> KeyOutput {
+        if self.raw.is_empty() {
+            // Any extra delimiter typed after a committed word means the text on screen no
+            // longer ends with `<word><delim>`, so the flip snapshot would be stale.
+            self.last_committed = None;
+            if !TokenGuard::is_continuing_symbol(ch) && ch != '.' {
+                if matches!(ch, '\n' | '\r' | '!' | '?' | ';' | ',') {
+                    self.context.reset();
+                }
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        // `:` and `-` directly after a word that was committed with Vietnamese diacritics are
+        // ordinary punctuation (`Ghi chú:`, `tiếng-việt`), not the start of a code/URL token.
+        // Untransformed tokens (`https:`, `C:`, `rust-lang`) still enter raw mode below.
+        let vietnamese_punctuation = matches!(ch, ':' | '-')
+            && self.transformed
+            && !self.restored_raw
+            && !self.token_guard.raw_mode;
+
+        // Continuing symbols (`_`, `/`, `\`, `:`, `@`, `-`) keep us inside a code/URL/path token.
+        if !vietnamese_punctuation && TokenGuard::is_continuing_symbol(ch) {
+            self.last_committed = None;
+            let output = if self.transformed && !self.restored_raw {
+                let raw_str: String = self.raw.iter().collect();
+                let mut text = raw_str.clone();
+                text.push(ch);
+                let out = diff_replace_with_suffix(&self.displayed, &raw_str, Some(ch));
+                self.raw.push(ch);
+                self.displayed = text;
+                self.restored_raw = true;
+                self.transformed = false;
+                self.token_guard.raw_mode = true;
+                out
+            } else {
+                self.raw.push(ch);
+                self.displayed.push(ch);
+                self.token_guard.raw_mode = true;
+                KeyOutput::PassThrough
+            };
+            return output;
+        }
+
+        let raw_str: String = self.raw.iter().collect();
+        let lower_raw = raw_str.to_ascii_lowercase();
+
+        let mut revert_to_raw = false;
+        let mut was_auto_restored = self.restored_raw;
+
+        if self.config.bilingual_auto_restore && self.transformed && !self.restored_raw {
+            // 1. Complete-syllable validation (catches un-circumflexed `ie`/`uo`/`ye`,
+            //    open `ă`/`â`, `q` without `u`, stop coda with `Tone::None`, etc.)
+            if !is_valid_syllable(
+                &self.onset,
+                self.d_bar,
+                &self.vowels,
+                &self.coda,
+                self.tone,
+                true,
+            ) {
+                revert_to_raw = true;
+            } else if self.is_personal_vietnamese(&lower_raw) {
+                revert_to_raw = false;
+            } else if self.is_personal_english(&lower_raw) {
+                revert_to_raw = true;
+            } else if is_always_english_override(&lower_raw) {
+                revert_to_raw = true;
+            } else if self.config.auto_restore_st_words && is_english_st_word(&lower_raw) {
+                revert_to_raw = true;
+            } else if self.context.is_english_context()
+                && (is_context_english_ambiguous(&lower_raw)
+                    || (!self.config.auto_restore_st_words && is_english_st_word(&lower_raw)))
+            {
+                revert_to_raw = true;
+            }
+        }
+
+        let out = if revert_to_raw {
+            was_auto_restored = true;
+            diff_replace_with_suffix(&self.displayed, &raw_str, Some(ch))
+        } else {
+            KeyOutput::PassThrough
+        };
+
+        let vi_candidate = if !self.restored_raw && self.displayed != raw_str {
+            Some(self.displayed.clone())
+        } else {
+            self.active_vi_candidate.clone()
+        };
+
+        if let Some(vi_form) = vi_candidate {
+            if vi_form != raw_str {
+                self.last_committed = Some(FlipSnapshot {
+                    vi_form,
+                    raw_form: raw_str.clone(),
+                    currently_raw: revert_to_raw || self.restored_raw,
+                    trailing_delim: Some(ch),
+                });
+            } else {
+                self.last_committed = None;
+            }
+        } else {
+            self.last_committed = None;
+        }
+
+        let committed_vietnamese_diacritic = self.transformed && !revert_to_raw && !self.restored_raw;
+        self.context.record_word(
+            &lower_raw,
+            was_auto_restored,
+            committed_vietnamese_diacritic,
+        );
+
+        if matches!(ch, '\n' | '\r' | '!' | '?' | ';') {
+            self.context.reset();
+        }
+
+        self.reset_word();
+        out
+    }
+
+    pub fn process_char(&mut self, ch: char) -> KeyOutput {
+        self.process_char_internal(ch, true)
+    }
+
+    fn process_char_internal(&mut self, ch: char, allow_bilingual: bool) -> KeyOutput {
+        // Delimiters or punctuation
+        if !ch.is_ascii_alphanumeric() {
+            return self.handle_delimiter(ch);
+        }
+
+        // Starting a new word invalidates any previous committed word flip target.
+        self.last_committed = None;
+
+        let is_first = self.raw.is_empty();
+        if self.raw.len() >= 24 {
+            // Safety cap for abnormally long tokens
+            self.raw.push(ch);
+            self.displayed.push(ch);
+            self.token_guard.raw_mode = true;
+            return KeyOutput::PassThrough;
+        }
+
+        self.raw.push(ch);
+        let prev_displayed = self.displayed.clone();
+
+        if self.token_guard.observe_char(ch, is_first) || self.restored_raw {
+            let raw_str: String = self.raw.iter().collect();
+            self.displayed = raw_str.clone();
+            if self.transformed && !self.restored_raw {
+                self.restored_raw = true;
+                self.transformed = false;
+                return diff_replace_with_suffix(&prev_displayed, &raw_str[..raw_str.len() - ch.len_utf8()], Some(ch));
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        // In Telex/SimpleTelex, digits break a Vietnamese word into a raw/alphanumeric token.
+        if self.config.method != InputMethod::Vni && ch.is_ascii_digit() {
+            let raw_str: String = self.raw.iter().collect();
+            self.displayed = raw_str.clone();
+            self.token_guard.raw_mode = true;
+            if self.transformed {
+                self.restored_raw = true;
+                self.transformed = false;
+                let prefix_len = raw_str.len() - ch.len_utf8();
+                return diff_replace_with_suffix(&prev_displayed, &raw_str[..prefix_len], Some(ch));
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        let lower = ch.to_ascii_lowercase();
+        let is_upper = ch.is_ascii_uppercase();
+
+        let applied_or_literal = self.apply_key(lower, is_upper);
+
+        if !applied_or_literal {
+            // Incompatible key broke Vietnamese syllable structure.
+            let raw_str: String = self.raw.iter().collect();
+            self.displayed = raw_str.clone();
+            if allow_bilingual && self.config.bilingual_auto_restore {
+                self.restored_raw = true;
+                let was_transformed = self.transformed;
+                self.transformed = false;
+                if was_transformed {
+                    let prefix_len = raw_str.len() - ch.len_utf8();
+                    return diff_replace_with_suffix(
+                        &prev_displayed,
+                        &raw_str[..prefix_len],
+                        Some(ch),
+                    );
+                }
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        let rendered = self.render_syllable();
+
+        // Check partial phonotactics if bilingual auto-restore is active.
+        if allow_bilingual
+            && self.config.bilingual_auto_restore
+            && !is_valid_syllable(
+                &self.onset,
+                self.d_bar,
+                &self.vowels,
+                &self.coda,
+                self.tone,
+                false,
+            )
+        {
+            let raw_str: String = self.raw.iter().collect();
+            self.displayed = raw_str.clone();
+            self.restored_raw = true;
+            let was_transformed = self.transformed;
+            self.transformed = false;
+            if was_transformed {
+                let prefix_len = raw_str.len() - ch.len_utf8();
+                return diff_replace_with_suffix(
+                    &prev_displayed,
+                    &raw_str[..prefix_len],
+                    Some(ch),
+                );
+            }
+            return KeyOutput::PassThrough;
+        }
+
+        self.displayed = rendered.clone();
+        let raw_str: String = self.raw.iter().collect();
+        self.transformed = self.displayed != raw_str;
+
+        // Immediate auto-restore for unambiguous `-st` English words (e.g. `rust`, `test`, `list`)
+        // so they don't wait for Space and never flicker as `rút`/`tét` at end-of-input.
+        if allow_bilingual
+            && self.config.bilingual_auto_restore
+            && self.config.auto_restore_st_words
+            && self.transformed
+            && self.config.method != InputMethod::Vni
+        {
+            let lower_raw = raw_str.to_ascii_lowercase();
+            if lower_raw.ends_with("st")
+                && is_english_st_word(&lower_raw)
+                && !self.is_personal_vietnamese(&lower_raw)
+            {
+                self.active_vi_candidate = Some(self.displayed.clone());
+                self.displayed = raw_str.clone();
+                self.restored_raw = true;
+                self.transformed = false;
+                let prefix_len = raw_str.len() - ch.len_utf8();
+                return diff_replace_with_suffix(
+                    &prev_displayed,
+                    &raw_str[..prefix_len],
+                    Some(ch),
+                );
+            }
+        }
+
+        if self.displayed == format!("{}{}", prev_displayed, ch) {
+            KeyOutput::PassThrough
+        } else {
+            diff_replace(&prev_displayed, &self.displayed)
+        }
+    }
+
+    fn apply_key(&mut self, lower: char, is_upper: bool) -> bool {
+        match self.config.method {
+            InputMethod::SimpleTelex => self.apply_telex_key(lower, is_upper, true),
+            InputMethod::Telex => self.apply_telex_key(lower, is_upper, false),
+            InputMethod::Vni => self.apply_vni_key(lower, is_upper),
+        }
+    }
+
+    fn apply_telex_key(&mut self, lower: char, is_upper: bool, simple_telex: bool) -> bool {
+        // 1. Tone keys: s, f, r, x, j, z
+        if let Some(target_tone) = telex_tone_key(lower) {
+            if !self.vowels.is_empty() {
+                if self.tone == target_tone {
+                    // Double tone key undoes tone and inserts literal key (e.g. `ass` -> `as`)
+                    self.tone = Tone::None;
+                    return self.append_literal(lower, is_upper);
+                }
+                if target_tone == Tone::None {
+                    if self.tone != Tone::None {
+                        self.tone = Tone::None;
+                        return true;
+                    }
+                    // 'z' with no tone is a non-Vietnamese literal letter -> break to raw
+                    return false;
+                }
+                if is_stop_coda(&self.coda)
+                    && matches!(target_tone, Tone::Huyen | Tone::Hoi | Tone::Nga)
+                {
+                    // Stop coda cannot take huyền/hỏi/ngã (e.g. `hocf` is invalid VN)
+                    return false;
+                }
+                self.tone = target_tone;
+                return true;
+            }
+        }
+
+        // 2. `dd` -> `đ` (including delayed `d`, e.g. `dangd` -> `đang`, undo on `ddd`)
+        if lower == 'd' && self.onset == "d" {
+            if !self.d_bar {
+                self.d_bar = true;
+                return true;
+            } else {
+                // `ddd` -> undo `đ` and treat as broken (`dd` + `d`)
+                self.d_bar = false;
+                return false;
+            }
+        }
+
+        // 3. Circumflex keys (`a`, `e`, `o`) when matching vowel exists
+        if matches!(lower, 'a' | 'e' | 'o') && !self.vowels.is_empty() {
+            let target_base = ascii_to_base_vowel(lower).unwrap();
+            if let Some(idx) = self.find_vowel_index(target_base) {
+                let current_shape = self.vowels[idx].shape;
+                if current_shape == VowelShape::Plain {
+                    self.vowels[idx].shape = VowelShape::Circumflex;
+                    return true;
+                } else if current_shape == VowelShape::Circumflex {
+                    // Double circumflex key undoes circumflex and appends literal (e.g. `aaa` -> `aa`)
+                    self.vowels[idx].shape = VowelShape::Plain;
+                    return self.append_literal(lower, is_upper);
+                } else if (target_base == BaseVowel::A && current_shape == VowelShape::Breve)
+                    || (target_base == BaseVowel::O && current_shape == VowelShape::Horn)
+                {
+                    self.vowels[idx].shape = VowelShape::Circumflex;
+                    return true;
+                }
+            }
+        }
+
+        // 4. `w` key (Breve `ă`, Horn `ơ`, `ư`, `ươ`)
+        if lower == 'w' {
+            if self.try_apply_w(simple_telex, is_upper) {
+                return true;
+            }
+            if simple_telex {
+                // Simple Telex: standalone `w` stays literal `w` without flicker
+                return self.append_literal('w', is_upper);
+            }
+            return false;
+        }
+
+        // 5. Normal letter append (onset, vowel, or coda)
+        self.append_literal(lower, is_upper)
+    }
+
+    fn apply_vni_key(&mut self, lower: char, is_upper: bool) -> bool {
+        // Tone digits: 1..5, 0 to clear tone
+        let tone_opt = match lower {
+            '1' => Some(Tone::Sac),
+            '2' => Some(Tone::Huyen),
+            '3' => Some(Tone::Hoi),
+            '4' => Some(Tone::Nga),
+            '5' => Some(Tone::Nang),
+            '0' => Some(Tone::None),
+            _ => None,
+        };
+        if let Some(target_tone) = tone_opt {
+            if !self.vowels.is_empty() {
+                if target_tone == Tone::None {
+                    if self.tone != Tone::None {
+                        self.tone = Tone::None;
+                        return true;
+                    }
+                    return false;
+                }
+                if self.tone == target_tone {
+                    self.tone = Tone::None;
+                    return false; // VNI double-digit restores raw digit
+                }
+                if is_stop_coda(&self.coda)
+                    && matches!(target_tone, Tone::Huyen | Tone::Hoi | Tone::Nga)
+                {
+                    return false;
+                }
+                self.tone = target_tone;
+                return true;
+            }
+            return false;
+        }
+
+        // Shape digits: 6 (^), 7 (horn), 8 (breve), 9 (đ)
+        match lower {
+            '6' => {
+                // Circumflex on a, e, or o
+                for i in (0..self.vowels.len()).rev() {
+                    let b = self.vowels[i].base;
+                    if shape_allowed_for(b, VowelShape::Circumflex) {
+                        if self.vowels[i].shape == VowelShape::Plain {
+                            self.vowels[i].shape = VowelShape::Circumflex;
+                            return true;
+                        } else if self.vowels[i].shape == VowelShape::Circumflex {
+                            self.vowels[i].shape = VowelShape::Plain;
+                            return false;
+                        }
+                    }
+                }
+                return false;
+            }
+            '7' => {
+                if self.try_apply_horn() {
+                    return true;
+                }
+                return false;
+            }
+            '8' => {
+                if let Some(idx) = self.find_vowel_index(BaseVowel::A) {
+                    if self.vowels[idx].shape == VowelShape::Plain {
+                        self.vowels[idx].shape = VowelShape::Breve;
+                        return true;
+                    } else if self.vowels[idx].shape == VowelShape::Breve {
+                        self.vowels[idx].shape = VowelShape::Plain;
+                        return false;
+                    }
+                }
+                return false;
+            }
+            '9' => {
+                if self.onset == "d" {
+                    if !self.d_bar {
+                        self.d_bar = true;
+                        return true;
+                    } else {
+                        self.d_bar = false;
+                        return false;
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+
+        if lower.is_ascii_digit() {
+            return false;
+        }
+
+        self.append_literal(lower, is_upper)
+    }
+
+    fn try_apply_w(&mut self, simple_telex: bool, is_upper: bool) -> bool {
+        // Check `uo` compound -> `ươ` or `uơ` first
+        if self.vowels.len() >= 2 {
+            for i in 0..(self.vowels.len() - 1) {
+                if self.vowels[i].base == BaseVowel::U && self.vowels[i + 1].base == BaseVowel::O {
+                    match (self.vowels[i].shape, self.vowels[i + 1].shape) {
+                        (VowelShape::Plain, VowelShape::Plain) => {
+                            if self.coda.is_empty() && self.vowels.len() == 2 {
+                                self.vowels[i + 1].shape = VowelShape::Horn;
+                            } else {
+                                self.vowels[i].shape = VowelShape::Horn;
+                                self.vowels[i + 1].shape = VowelShape::Horn;
+                            }
+                            return true;
+                        }
+                        (VowelShape::Horn, VowelShape::Plain) => {
+                            self.vowels[i + 1].shape = VowelShape::Horn;
+                            return true;
+                        }
+                        (VowelShape::Plain, VowelShape::Horn) => {
+                            self.vowels[i + 1].shape = VowelShape::Plain;
+                            return false;
+                        }
+                        (VowelShape::Horn, VowelShape::Horn) => {
+                            self.vowels[i].shape = VowelShape::Plain;
+                            self.vowels[i + 1].shape = VowelShape::Plain;
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Check `o` or `u` for horn, or `a` for breve (`ă`)
+        for i in (0..self.vowels.len()).rev() {
+            match self.vowels[i].base {
+                BaseVowel::O => match self.vowels[i].shape {
+                    VowelShape::Plain | VowelShape::Circumflex => {
+                        self.vowels[i].shape = VowelShape::Horn;
+                        return true;
+                    }
+                    VowelShape::Horn => {
+                        self.vowels[i].shape = VowelShape::Plain;
+                        return false;
+                    }
+                    _ => {}
+                },
+                BaseVowel::U => {
+                    if self.vowels[i].shape == VowelShape::Plain {
+                        self.vowels[i].shape = VowelShape::Horn;
+                        return true;
+                    } else if self.vowels[i].shape == VowelShape::Horn {
+                        self.vowels[i].shape = VowelShape::Plain;
+                        return false;
+                    }
+                }
+                BaseVowel::A => match self.vowels[i].shape {
+                    VowelShape::Plain | VowelShape::Circumflex => {
+                        self.vowels[i].shape = VowelShape::Breve;
+                        return true;
+                    }
+                    VowelShape::Breve => {
+                        self.vowels[i].shape = VowelShape::Plain;
+                        return false;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // Full Telex standalone `w` -> `ư` when no `a/o/u` present (and `gi` + `w` -> `giư`)
+        if !simple_telex && self.coda.is_empty() {
+            if self.onset == "g"
+                && self.vowels.len() == 1
+                && self.vowels[0].base == BaseVowel::I
+                && self.vowels[0].shape == VowelShape::Plain
+            {
+                let i_upper = self.vowels[0].is_upper;
+                self.vowels.clear();
+                self.onset.push('i');
+                self.onset_cases.push(i_upper);
+                self.vowels
+                    .push(VowelSlot::new(BaseVowel::U, VowelShape::Horn, is_upper));
+                return true;
+            }
+            if self.vowels.is_empty() {
+                self.vowels
+                    .push(VowelSlot::new(BaseVowel::U, VowelShape::Horn, is_upper));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_apply_horn(&mut self) -> bool {
+        if self.vowels.len() >= 2 {
+            for i in 0..(self.vowels.len() - 1) {
+                if self.vowels[i].base == BaseVowel::U && self.vowels[i + 1].base == BaseVowel::O {
+                    match (self.vowels[i].shape, self.vowels[i + 1].shape) {
+                        (VowelShape::Plain, VowelShape::Plain) => {
+                            if self.coda.is_empty() && self.vowels.len() == 2 {
+                                self.vowels[i + 1].shape = VowelShape::Horn;
+                            } else {
+                                self.vowels[i].shape = VowelShape::Horn;
+                                self.vowels[i + 1].shape = VowelShape::Horn;
+                            }
+                            return true;
+                        }
+                        (VowelShape::Horn, VowelShape::Plain) => {
+                            self.vowels[i + 1].shape = VowelShape::Horn;
+                            return true;
+                        }
+                        (VowelShape::Plain, VowelShape::Horn) => {
+                            self.vowels[i + 1].shape = VowelShape::Plain;
+                            return false;
+                        }
+                        (VowelShape::Horn, VowelShape::Horn) => {
+                            self.vowels[i].shape = VowelShape::Plain;
+                            self.vowels[i + 1].shape = VowelShape::Plain;
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for i in (0..self.vowels.len()).rev() {
+            if matches!(self.vowels[i].base, BaseVowel::O | BaseVowel::U) {
+                if self.vowels[i].shape == VowelShape::Plain {
+                    self.vowels[i].shape = VowelShape::Horn;
+                    return true;
+                } else if self.vowels[i].shape == VowelShape::Horn {
+                    self.vowels[i].shape = VowelShape::Plain;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn promote_uo_horn(&mut self) {
+        if self.vowels.len() >= 2
+            && self.vowels[0].base == BaseVowel::U
+            && self.vowels[1].base == BaseVowel::O
+        {
+            let s0 = self.vowels[0].shape;
+            let s1 = self.vowels[1].shape;
+            if (s0 == VowelShape::Horn && s1 == VowelShape::Plain)
+                || (s0 == VowelShape::Plain && s1 == VowelShape::Horn)
+            {
+                self.vowels[0].shape = VowelShape::Horn;
+                self.vowels[1].shape = VowelShape::Horn;
+            }
+        }
+    }
+
+    fn find_vowel_index(&self, base: BaseVowel) -> Option<usize> {
+        self.vowels.iter().rposition(|v| v.base == base)
+    }
+
+    fn append_literal(&mut self, lower: char, is_upper: bool) -> bool {
+        if let Some(base) = ascii_to_base_vowel(lower) {
+            if !self.coda.is_empty() {
+                // Vowel after a coda breaks Vietnamese syllable structure (e.g. `note`, `make`, `code`).
+                return false;
+            }
+            // Promote `g` + `[I]` -> `gi` onset when a subsequent vowel arrives (`gia`, `giếng`, `giờ`).
+            if self.onset == "g"
+                && self.vowels.len() == 1
+                && self.vowels[0].base == BaseVowel::I
+                && self.vowels[0].shape == VowelShape::Plain
+            {
+                let i_upper = self.vowels[0].is_upper;
+                self.vowels.clear();
+                self.onset.push('i');
+                self.onset_cases.push(i_upper);
+            }
+            // Promote `q` + `u` -> `qu` onset.
+            if self.onset == "q" && self.vowels.is_empty() && base == BaseVowel::U {
+                self.onset.push('u');
+                self.onset_cases.push(is_upper);
+                return true;
+            }
+            if self.onset == "q" && base != BaseVowel::U {
+                return false;
+            }
+            if self.vowels.len() >= 3 {
+                return false;
+            }
+            self.vowels
+                .push(VowelSlot::new(base, VowelShape::Plain, is_upper));
+            if self.vowels.len() >= 3 {
+                self.promote_uo_horn();
+            }
+            return true;
+        }
+
+        // Consonant
+        if self.vowels.is_empty() {
+            // Part of onset
+            if self.onset == "q" {
+                return false; // `q` must be followed by `u`
+            }
+            self.onset.push(lower);
+            self.onset_cases.push(is_upper);
+            return is_valid_onset_prefix(&self.onset, self.d_bar);
+        }
+
+        // Part of coda
+        self.coda.push(lower);
+        self.coda_cases.push(is_upper);
+        self.promote_uo_horn();
+        is_valid_coda(&self.coda)
+    }
+
+    fn tone_target_index(&self) -> Option<usize> {
+        let len = self.vowels.len();
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Some(0);
+        }
+
+        // Priority 1: If there is a modified vowel (`â`, `ê`, `ô`, `ă`, `ơ`, `ư`),
+        // prefer the last modified vowel (`ươ` -> `ơ` at index 1; `uôi` -> `ô` at index 1).
+        if let Some(pos) = self
+            .vowels
+            .iter()
+            .rposition(|v| v.shape != VowelShape::Plain)
+        {
+            return Some(pos);
+        }
+
+        // Priority 2: 3 plain vowels -> middle vowel (e.g. `oai` -> `a`, `uyu` -> `y`)
+        if len == 3 {
+            return Some(1);
+        }
+
+        // Priority 3: 2 plain vowels
+        if !self.coda.is_empty() {
+            // Closed syllable: tone always goes on the second vowel (`hoàn`, `toán`, `huỳnh`, `xoong`)
+            return Some(1);
+        }
+
+        // Open 2-vowel syllable: Modern (`hòa`, `thủy`, `khỏe`) vs Classic (`hoà`, `thuỷ`, `khoẻ`)
+        let is_medial_oa_oe_uy = matches!(
+            (self.vowels[0].base, self.vowels[1].base),
+            (BaseVowel::O, BaseVowel::A)
+                | (BaseVowel::O, BaseVowel::E)
+                | (BaseVowel::U, BaseVowel::Y)
+        );
+        if is_medial_oa_oe_uy {
+            match self.config.tone_rule {
+                ToneRule::Modern => Some(0),
+                ToneRule::Classic => Some(1),
+            }
+        } else {
+            // `ai`, `ao`, `au`, `ay`, `eo`, `ia`, `iu`, `oi`, `ua`, `ui`, `ưa` -> first vowel
+            Some(0)
+        }
+    }
+
+    fn render_syllable(&self) -> String {
+        let mut out = String::with_capacity(self.onset.len() + self.vowels.len() * 3 + self.coda.len());
+
+        for (i, ch) in self.onset.chars().enumerate() {
+            let is_upper = self.onset_cases.get(i).copied().unwrap_or(false);
+            if i == 0 && ch == 'd' {
+                out.push(compose_d(self.d_bar, is_upper));
+            } else if is_upper {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(ch);
+            }
+        }
+
+        let tone_idx = self.tone_target_index();
+        for (i, slot) in self.vowels.iter().enumerate() {
+            let t = if Some(i) == tone_idx {
+                self.tone
+            } else {
+                Tone::None
+            };
+            out.push(slot.to_char(t));
+        }
+
+        for (i, ch) in self.coda.chars().enumerate() {
+            let is_upper = self.coda_cases.get(i).copied().unwrap_or(false);
+            if is_upper {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(ch);
+            }
+        }
+
+        out
+    }
+
+    /// Convenience helper for CLI testing and unit tests: feeds an entire input string
+    /// and returns the exact rendered output as a Windows editor would receive it.
+    pub fn process_str(&mut self, input: &str) -> String {
+        let mut buf = String::with_capacity(input.len() * 2);
+        for ch in input.chars() {
+            if ch == '\x08' {
+                self.handle_backspace();
+                buf.pop();
+                continue;
+            }
+            match self.process_char(ch) {
+                KeyOutput::PassThrough => buf.push(ch),
+                KeyOutput::Replace { backspaces, text } => {
+                    for _ in 0..backspaces {
+                        buf.pop();
+                    }
+                    buf.push_str(&text);
+                }
+            }
+        }
+        buf
+    }
+}
+
+fn telex_tone_key(lower: char) -> Option<Tone> {
+    match lower {
+        's' => Some(Tone::Sac),
+        'f' => Some(Tone::Huyen),
+        'r' => Some(Tone::Hoi),
+        'x' => Some(Tone::Nga),
+        'j' => Some(Tone::Nang),
+        'z' => Some(Tone::None),
+        _ => None,
+    }
+}
+
+fn diff_replace(old: &str, new: &str) -> KeyOutput {
+    diff_replace_with_suffix(old, new, None)
+}
+
+fn diff_replace_with_suffix(old: &str, new: &str, suffix: Option<char>) -> KeyOutput {
+    let mut old_chars = old.chars();
+    let mut new_chars = new.chars();
+    let mut common_chars = 0usize;
+
+    loop {
+        match (old_chars.next(), new_chars.next()) {
+            (Some(a), Some(b)) if a == b => common_chars += 1,
+            _ => break,
+        }
+    }
+
+    let old_total_chars = old.chars().count();
+    let backspaces = old_total_chars - common_chars;
+    let mut text: String = new.chars().skip(common_chars).collect();
+    if let Some(ch) = suffix {
+        text.push(ch);
+    }
+
+    if backspaces == 0 && text.is_empty() {
+        KeyOutput::PassThrough
+    } else {
+        KeyOutput::Replace { backspaces, text }
+    }
+}

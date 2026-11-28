@@ -1,0 +1,19 @@
+[package]
+name = "installer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "leak-key-setup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+dirs = { workspace = true }
+tiny-skia = { workspace = true }
+
+[build-dependencies]
+winresource = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

@@ -1,0 +1,24 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "leak-key"
+path = "src/main.rs"
+
+[[bin]]
+name = "leak-key-cli"
+path = "src/cli.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+config = { path = "../config" }
+engine-core = { path = "../engine-core" }
+tiny-skia = { workspace = true }
+
+[build-dependencies]
+winresource = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
