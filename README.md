@@ -22,8 +22,7 @@ Bộ gõ tiếng Việt **song ngữ không cần chuyển chế độ**, **khô
 - **100% Native Rust UI (`tiny-skia` + GDI ClearType + Windows 11 DWM)**: Không dùng trình duyệt, không WebView2, không mở port nội bộ; đóng gói duy nhất thành 1 file `leak-key.exe` (~1 MB) và tốn **0 MB** RAM giao diện khi đóng.
 - **Chuột trái biểu tượng khay hệ thống (`V` / `E`)** hoặc chuột phải chọn **"Mở bảng điều khiển"** (hoặc chạy `.\target\release\leak-key.exe --ui`) để mở cửa sổ cài đặt nhỏ gọn phong cách `leak-design`.
 - **`Right Shift` (nhấn nhả đơn)**: Lật nhanh từ vừa gõ giữa tiếng Việt và tiếng Anh gốc (`sẽ` ⇄ `sex`, `cả` ⇄ `car`, `rút` ⇄ `rust`).
-- **`Alt + Z`**: Bật/Tắt nhanh tiếng Việt cho ứng dụng đang mở (chỉ trong phiên hiện tại).
-- **`Ctrl + Alt + Z`**: Thêm hoặc gỡ ứng dụng đang mở khỏi danh sách tự bật trong `config.toml`.
+- **Không có phím tắt toàn cục nào khác.** Bật/tắt tiếng Việt cho app đang mở ("phiên này") và ghim app vào danh sách tự bật đều làm bằng nút trong bảng điều khiển hoặc mục trong menu khay. Bảng điều khiển luôn tác động lên app bạn vừa dùng trước đó, không phải chính cửa sổ cài đặt.
 - Chuột phải vào biểu tượng **`V` / `E`** ở khay hệ thống (System Tray) để đổi nhanh kiểu gõ, quy tắc bỏ dấu, chế độ mặc định, hoặc mở `config.toml`.
 
 ## Quy tắc xử lý ký tự đặc biệt
@@ -61,7 +60,6 @@ Tổng khoảng 1,7 µs mỗi phím. **Chưa đo:** độ trễ hệ điều hà
 
 ## Giới hạn đã biết
 
-- `Alt+Z` và `Ctrl+Alt+Z` là phím tắt toàn cục nên có thể tranh với app khác (ví dụ VS Code). Nếu đăng ký thất bại, khay hệ thống sẽ báo; đặt `hotkeys_enabled = false` trong `config.toml` để tắt (có hiệu lực khi mở lại app).
 - Với bố cục bàn phím không phải US, phím ra ký tự không phải ASCII (ví dụ `é` trên AZERTY) không đi qua bộ gõ.
 - Khi bật "sửa autocomplete", mỗi lần viết lại chữ có chèn rồi xóa một ký tự U+202F. Nếu ô nhập đã đầy giới hạn độ dài, ký tự này không chèn được và có thể mất một ký tự thật. Tắt bằng `fix_autocomplete = false`.
 - Nếu Windows tự gỡ hook vì xử lý quá lâu, app chỉ gắn lại hook khi bạn chuyển app hoặc đổi màn hình.

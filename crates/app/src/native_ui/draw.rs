@@ -837,7 +837,7 @@ unsafe fn draw_texts(
     // 6. Footer
     let fr = l.footer_rect;
     if fr.y + fr.h > l.top_bar.h {
-        draw_text(dc, fonts.sub, "Alt+Z Bật · RShift Lật · Ctrl+Alt+Z Lưu", Rect::new(fr.x + 2.0, fr.y, fr.w - 104.0, fr.h), muted_c, DT_LEFT, scale);
+        draw_text(dc, fonts.sub, "Right Shift: lật từ vừa gõ", Rect::new(fr.x + 2.0, fr.y, fr.w - 104.0, fr.h), muted_c, DT_LEFT, scale);
         draw_text(dc, fonts.sub, "Mở config.toml", l.open_cfg_link, link_c, DT_RIGHT, scale);
     }
 

@@ -189,7 +189,7 @@ fn handle_foreground_change(state: &AppState, hwnd: HWND, force_rehook: bool) {
         return;
     };
 
-    // Ignore our own tray/settings window so hotkeys and menu clicks always act on the user's app.
+    // Ignore our own tray/settings window so control panel and menu clicks always act on the user's app.
     if exe == "leak-key.exe" {
         return;
     }

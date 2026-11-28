@@ -36,9 +36,6 @@ pub struct Config {
     pub flip_key_rshift: bool,
     #[serde(default = "default_true")]
     pub fix_autocomplete: bool,
-    /// Register the global `Alt+Z` / `Ctrl+Alt+Z` hotkeys (takes effect on restart).
-    #[serde(default = "default_true")]
-    pub hotkeys_enabled: bool,
     #[serde(default)]
     pub ui_dark_mode: Option<bool>,
     #[serde(default)]
@@ -59,7 +56,6 @@ impl Default for Config {
             auto_restore_st_words: true,
             flip_key_rshift: true,
             fix_autocomplete: true,
-            hotkeys_enabled: true,
             ui_dark_mode: None,
             always_vietnamese: Vec::new(),
             always_english: Vec::new(),

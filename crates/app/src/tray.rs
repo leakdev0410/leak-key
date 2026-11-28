@@ -13,9 +13,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -26,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED, MF_DISABLED, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, RegisterWindowMessageW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
@@ -34,9 +31,6 @@ pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 20;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 21;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_FG_SYNC: usize = 101;
-
-const HOTKEY_TOGGLE_SESSION: i32 = 1;
-const HOTKEY_TOGGLE_AUTO_APP: i32 = 2;
 
 const CMD_OPEN_UI: usize = 1000;
 const CMD_TOGGLE_SESSION: usize = 1001;
@@ -111,28 +105,7 @@ pub fn run_tray_loop(state: Arc<AppState>, open_ui_on_start: bool) {
             Ordering::Relaxed,
         );
 
-        // Zero-overhead global hotkeys: Alt+Z (toggle) and Ctrl+Alt+Z (auto-list).
-        // They can be disabled with `hotkeys_enabled = false` in config.toml when they clash.
-        let hotkeys_enabled = state.config.read().map(|c| c.hotkeys_enabled).unwrap_or(true);
-        let mut hotkey_warning: Option<&str> = None;
-        if hotkeys_enabled {
-            let ok_toggle =
-                RegisterHotKey(hwnd, HOTKEY_TOGGLE_SESSION, MOD_ALT | MOD_NOREPEAT, b'Z' as u32) != 0;
-            let ok_auto = RegisterHotKey(
-                hwnd,
-                HOTKEY_TOGGLE_AUTO_APP,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                b'Z' as u32,
-            ) != 0;
-            if !ok_toggle || !ok_auto {
-                hotkey_warning = Some("Không đăng ký được Alt+Z / Ctrl+Alt+Z (đã bị app khác dùng). Dùng menu khay hoặc đặt hotkeys_enabled = false.");
-            }
-        }
-
         add_tray_icon(hwnd, &state);
-        if let Some(msg) = hotkey_warning {
-            update_tray_icon(hwnd, &state, Some(msg));
-        }
         SetTimer(hwnd, TIMER_FG_SYNC, 350, None);
         if open_ui_on_start {
             open_or_focus_window(state.clone());
@@ -145,8 +118,6 @@ pub fn run_tray_loop(state: Arc<AppState>, open_ui_on_start: bool) {
         }
 
         KillTimer(hwnd, TIMER_FG_SYNC);
-        UnregisterHotKey(hwnd, HOTKEY_TOGGLE_SESSION);
-        UnregisterHotKey(hwnd, HOTKEY_TOGGLE_AUTO_APP);
         remove_tray_icon(hwnd);
 
         if let Some(&(on, off)) = ICONS.get() {
@@ -196,16 +167,6 @@ unsafe extern "system" fn tray_wnd_proc(
                 on_display_change(state);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_HOTKEY => {
-            if let Some(state) = TRAY_STATE.get() {
-                match wparam as i32 {
-                    HOTKEY_TOGGLE_SESSION => toggle_session_for_current(hwnd, state),
-                    HOTKEY_TOGGLE_AUTO_APP => toggle_auto_app_for_current(hwnd, state),
-                    _ => {}
-                }
-            }
-            0
         }
         WM_TRAY_CALLBACK => {
             let event = (lparam as u32) & 0xFFFF;
@@ -420,13 +381,13 @@ unsafe fn show_context_menu(hwnd: HWND, state: &AppState) {
     append_item(
         menu,
         CMD_TOGGLE_SESSION,
-        "Bật/Tắt nhanh cho app này (Alt+Z)",
+        "Bật/Tắt nhanh cho app này (phiên này)",
         MF_STRING | if policy.is_active() { MF_CHECKED } else { MF_UNCHECKED },
     );
     append_item(
         menu,
         CMD_TOGGLE_AUTO_APP,
-        "Thêm/Gỡ app này khỏi danh sách tự động (Ctrl+Alt+Z)",
+        "Thêm/Gỡ app này khỏi danh sách tự động",
         MF_STRING,
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
