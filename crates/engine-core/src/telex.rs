@@ -41,6 +41,16 @@ struct FlipSnapshot {
     trailing_delim: Option<char>,
 }
 
+/// The word just committed by a delimiter, kept so Backspace over that delimiter can reopen it.
+#[derive(Debug, Clone)]
+struct ReopenInfo {
+    raw: Vec<char>,
+    /// Exactly what is on screen for the word (without the delimiter).
+    screen: String,
+    restored_raw: bool,
+    active_vi_candidate: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyOutput {
     PassThrough,
@@ -53,9 +63,13 @@ pub struct Engine {
     raw: Vec<char>,
     displayed: String,
     restored_raw: bool,
+    /// Set when Backspace trimmed a word that had fallen back to raw text: the next typed
+    /// character re-checks whether the remaining raw keys form a Vietnamese syllable again.
+    resume_pending: bool,
     transformed: bool,
     active_vi_candidate: Option<String>,
     last_committed: Option<FlipSnapshot>,
+    reopen: Option<ReopenInfo>,
     token_guard: TokenGuard,
     context: ContextTracker,
 
@@ -76,9 +90,11 @@ impl Engine {
             raw: Vec::with_capacity(32),
             displayed: String::with_capacity(32),
             restored_raw: false,
+            resume_pending: false,
             transformed: false,
             active_vi_candidate: None,
             last_committed: None,
+            reopen: None,
             token_guard: TokenGuard::default(),
             context: ContextTracker::default(),
             onset: String::with_capacity(8),
@@ -105,8 +121,10 @@ impl Engine {
         self.raw.clear();
         self.displayed.clear();
         self.restored_raw = false;
+        self.resume_pending = false;
         self.transformed = false;
         self.active_vi_candidate = None;
+        self.reopen = None;
         self.token_guard.reset();
         self.clear_syllable();
     }
@@ -130,8 +148,13 @@ impl Engine {
 
     pub fn handle_backspace(&mut self) {
         self.last_committed = None;
+        let reopen = self.reopen.take();
         if self.displayed.is_empty() {
             self.reset_word();
+            // Backspace over the delimiter that just ended a word: continue editing that word.
+            if let Some(info) = reopen {
+                self.reopen_word(info);
+            }
             return;
         }
         if self.restored_raw || self.token_guard.raw_mode {
@@ -139,6 +162,15 @@ impl Engine {
             self.displayed.pop();
             if self.displayed.is_empty() {
                 self.reset_word();
+                return;
+            }
+            // The character that forced raw mode may be the one just deleted (stray vowel,
+            // digit, camelCase capital...). Re-evaluate so the word can turn Vietnamese again
+            // once the user keeps typing.
+            self.refresh_token_guard();
+            if !self.token_guard.raw_mode {
+                self.restored_raw = true; // screen text is raw until the next key re-checks it
+                self.resume_pending = self.active_vi_candidate.is_none();
             }
             return;
         }
@@ -174,6 +206,81 @@ impl Engine {
         self.raw = self.rebuild_raw_from_syllable();
         let raw_str: String = self.raw.iter().collect();
         self.transformed = self.displayed != raw_str;
+    }
+
+    /// Restores the editing state of a word whose trailing delimiter was just deleted.
+    /// Leaves the engine with an empty word if the on-screen text cannot be reconciled.
+    fn reopen_word(&mut self, info: ReopenInfo) {
+        if info.raw.is_empty() {
+            return;
+        }
+        self.raw = info.raw;
+        self.refresh_token_guard();
+        if self.token_guard.raw_mode {
+            self.reset_word();
+            return;
+        }
+        if info.restored_raw {
+            self.displayed = info.screen;
+            self.restored_raw = true;
+            self.resume_pending = info.active_vi_candidate.is_none();
+            self.active_vi_candidate = info.active_vi_candidate;
+            return;
+        }
+        let len = self.raw.len();
+        if self.try_resume_syllable(len) && self.render_syllable() == info.screen {
+            let raw_str: String = self.raw.iter().collect();
+            self.transformed = info.screen != raw_str;
+            self.displayed = info.screen;
+        } else {
+            self.reset_word();
+        }
+    }
+
+    /// Recomputes the raw-token guard from the remaining raw keys after a Backspace.
+    fn refresh_token_guard(&mut self) {
+        self.token_guard.reset();
+        let is_vni = self.config.method == InputMethod::Vni;
+        for (i, &c) in self.raw.iter().enumerate() {
+            if TokenGuard::is_continuing_symbol(c) || (!is_vni && c.is_ascii_digit()) {
+                self.token_guard.raw_mode = true;
+            } else {
+                self.token_guard.observe_char(c, i == 0);
+            }
+        }
+        if self.raw.len() >= 24 {
+            self.token_guard.raw_mode = true;
+        }
+    }
+
+    /// Replays `raw[..prefix_len]` into a fresh syllable. Returns `false` (leaving the syllable
+    /// empty) when those keys do not form a Vietnamese syllable prefix.
+    fn try_resume_syllable(&mut self, prefix_len: usize) -> bool {
+        self.clear_syllable();
+        let prefix: Vec<char> = self.raw[..prefix_len].to_vec();
+        let mut ok = true;
+        for c in prefix {
+            if !c.is_ascii_alphanumeric()
+                || (self.config.method != InputMethod::Vni && c.is_ascii_digit())
+                || !self.apply_key(c.to_ascii_lowercase(), c.is_ascii_uppercase())
+            {
+                ok = false;
+                break;
+            }
+        }
+        ok = ok
+            && is_valid_syllable(
+                &self.onset,
+                self.d_bar,
+                &self.vowels,
+                &self.coda,
+                self.tone,
+                false,
+            );
+        if !ok {
+            self.clear_syllable();
+        }
+        ok
     }
 
     fn rebuild_raw_from_syllable(&self) -> Vec<char> {
@@ -301,6 +408,7 @@ impl Engine {
                 new_full.push(d);
             }
             snap.currently_raw = !snap.currently_raw;
+            self.reopen = None; // screen text changes under the saved word
             if snap.currently_raw {
                 self.context.force_english();
             } else {
@@ -331,6 +439,7 @@ impl Engine {
             // Any extra delimiter typed after a committed word means the text on screen no
             // longer ends with `<word><delim>`, so the flip snapshot would be stale.
             self.last_committed = None;
+            self.reopen = None;
             if !TokenGuard::is_continuing_symbol(ch) && ch != '.' {
                 if matches!(ch, '\n' | '\r' | '!' | '?' | ';' | ',') {
                     self.context.reset();
@@ -443,7 +552,27 @@ impl Engine {
             self.context.reset();
         }
 
+        let reopen = if self.token_guard.raw_mode {
+            None
+        } else {
+            Some(ReopenInfo {
+                raw: self.raw.clone(),
+                screen: if revert_to_raw {
+                    raw_str.clone()
+                } else {
+                    self.displayed.clone()
+                },
+                restored_raw: revert_to_raw || self.restored_raw,
+                active_vi_candidate: if revert_to_raw {
+                    None
+                } else {
+                    self.active_vi_candidate.clone()
+                },
+            })
+        };
+
         self.reset_word();
+        self.reopen = reopen;
         out
     }
 
@@ -459,6 +588,7 @@ impl Engine {
 
         // Starting a new word invalidates any previous committed word flip target.
         self.last_committed = None;
+        self.reopen = None;
 
         let is_first = self.raw.is_empty();
         if self.raw.len() >= 24 {
@@ -471,6 +601,18 @@ impl Engine {
 
         self.raw.push(ch);
         let prev_displayed = self.displayed.clone();
+
+        if self.resume_pending {
+            self.resume_pending = false;
+            if self.restored_raw
+                && !self.token_guard.raw_mode
+                && self.try_resume_syllable(self.raw.len() - 1)
+            {
+                // Remaining keys are a valid Vietnamese prefix again: type on as Vietnamese.
+                // `displayed` still holds the raw text that is on screen, so the diff stays exact.
+                self.restored_raw = false;
+            }
+        }
 
         if self.token_guard.observe_char(ch, is_first) || self.restored_raw {
             let raw_str: String = self.raw.iter().collect();

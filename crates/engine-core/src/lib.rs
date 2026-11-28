@@ -366,4 +366,37 @@ mod tests {
         assert_eq!(eval(InputMethod::SimpleTelex, "boo\x08a"), "ba");
         assert_eq!(eval(InputMethod::SimpleTelex, "ddang\x08\x08\x08i"), "đi");
     }
+
+    #[test]
+    fn backspace_over_delimiter_reopens_previous_word() {
+        let st = InputMethod::SimpleTelex;
+        // Plain word, Vietnamese word, and a word missing its tone.
+        assert_eq!(eval(st, "chao \x08f"), "chào");
+        assert_eq!(eval(st, "tieengs \x08x"), "tiễng");
+        assert_eq!(eval(st, "vieet \x08j"), "việt");
+        assert_eq!(eval(st, "xin chao \x08\x08\x08\x08\x08o"), "xin o");
+        // Punctuation delimiter and mid-sentence editing.
+        assert_eq!(eval(st, "xin chao,\x08f"), "xin chào");
+        assert_eq!(eval(st, "toi \x08\x08\x08\x08ddi"), "đi");
+        // Wrong word: a second delimiter in between means nothing to reopen.
+        assert_eq!(eval(st, "chao  \x08f"), "chao f");
+        // English words stay English.
+        assert_eq!(eval(st, "hello \x08s"), "hellos");
+        assert_eq!(eval(InputMethod::Vni, "chao \x082"), "chào");
+    }
+
+    #[test]
+    fn vietnamese_resumes_after_backspace_from_raw_fallback() {
+        // A stray vowel after the coda restores the word to raw text; deleting it must let the
+        // remaining keys become Vietnamese again.
+        assert_eq!(eval(InputMethod::SimpleTelex, "tieengsa\x08\x08s"), "tiếng");
+        assert_eq!(eval(InputMethod::SimpleTelex, "tieengsa\x08\x08\x08\x08\x08\x08\x08\x08tieengs"), "tiếng");
+        assert_eq!(eval(InputMethod::Telex, "tieengsa\x08\x08s"), "tiếng");
+        assert_eq!(eval(InputMethod::Vni, "tie6ng1a\x08\x081"), "tiếng");
+        // A stray digit / camelCase capital that forced raw mode is deleted.
+        assert_eq!(eval(InputMethod::SimpleTelex, "viet9\x08ej"), "việt");
+        // Still raw when the remaining text is genuinely not Vietnamese.
+        assert_eq!(eval(InputMethod::SimpleTelex, "windows\x08s"), "windows");
+        assert_eq!(eval(InputMethod::SimpleTelex, "tieengsa\x08s"), eval(InputMethod::SimpleTelex, "tieengss"));
+    }
 }
