@@ -5,11 +5,25 @@ const VALID_ONSETS: &[&str] = &[
     "p", "ph", "qu", "r", "s", "t", "th", "tr", "v", "x",
 ];
 
-const VALID_CODAS: &[&str] = &["", "c", "ch", "m", "n", "ng", "nh", "p", "t"];
+/// `k` only closes the highland place names `Đắk`, `Lắk`, `Pắk` (checked in `is_valid_syllable`).
+const VALID_CODAS: &[&str] = &["", "c", "ch", "k", "m", "n", "ng", "nh", "p", "t"];
+
+/// Chat/official abbreviations written with a real `đ`: `đc`, `đt`, `đk`, `ĐH`, `ĐHQG`...
+/// `DDR`, `DDL`, `DDS`, `DDP` are technical acronyms and stay ASCII.
+fn is_d_bar_abbreviation(onset: &str) -> bool {
+    let b = onset.as_bytes();
+    b.len() >= 2
+        && b.len() <= 8
+        && b[0] == b'd'
+        && !matches!(b[1], b'd' | b'l' | b'p' | b'r' | b's')
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_lowercase() && ascii_to_base_vowel(c as char).is_none())
+}
 
 pub fn is_valid_onset_prefix(onset: &str, d_bar: bool) -> bool {
     if d_bar && onset != "d" {
-        return false;
+        return is_d_bar_abbreviation(onset);
     }
     if onset == "q" {
         // 'q' is valid mid-word while waiting for 'u'
@@ -23,7 +37,7 @@ pub fn is_valid_coda(coda: &str) -> bool {
 }
 
 pub fn is_stop_coda(coda: &str) -> bool {
-    matches!(coda, "c" | "ch" | "p" | "t")
+    matches!(coda, "c" | "ch" | "k" | "p" | "t")
 }
 
 /// Checks if a syllable is structurally valid Vietnamese during typing (partial)
@@ -36,6 +50,10 @@ pub fn is_valid_syllable(
     tone: Tone,
     complete: bool,
 ) -> bool {
+    if d_bar && vowels.is_empty() {
+        // `đ` on its own (currency, shorthand) or an abbreviation such as `đc`.
+        return coda.is_empty() && is_valid_onset_prefix(onset, true);
+    }
     if d_bar && onset != "d" {
         return false;
     }
@@ -50,6 +68,15 @@ pub fn is_valid_syllable(
     }
     if vowels.is_empty() {
         return !complete;
+    }
+
+    if coda == "k" {
+        let v = vowels[0];
+        return matches!(onset, "d" | "l" | "p")
+            && vowels.len() == 1
+            && v.base == BaseVowel::A
+            && (v.shape == VowelShape::Breve || (v.shape == VowelShape::Plain && !complete))
+            && !matches!(tone, Tone::Huyen | Tone::Hoi | Tone::Nga);
     }
 
     // Stop codas (c, ch, p, t) only allow Sac or Nang in a complete Vietnamese syllable
@@ -74,8 +101,19 @@ pub fn is_valid_syllable(
             BaseVowel::A | BaseVowel::O | BaseVowel::U
         )
     {
-        // 'k' only precedes e, ê, i, y in Vietnamese orthography.
-        return false;
+        // 'k' only precedes e, ê, i, y in Vietnamese orthography, except `Kông` (Hồng Kông, Mê Kông).
+        let is_kong = vowels.len() == 1
+            && first.base == BaseVowel::O
+            && match first.shape {
+                VowelShape::Circumflex if complete => coda == "ng",
+                VowelShape::Circumflex | VowelShape::Plain if !complete => {
+                    matches!(coda, "" | "n" | "ng")
+                }
+                _ => false,
+            };
+        if !is_kong {
+            return false;
+        }
     }
     if onset == "c"
         && matches!(first.base, BaseVowel::E | BaseVowel::I | BaseVowel::Y)
@@ -209,7 +247,6 @@ fn is_valid_2_vowels(
         | ((O, Plain), (I, Plain))
         | ((O, Circumflex), (I, Plain))
         | ((O, Horn), (I, Plain))
-        | ((U, Plain), (A, Plain))
         | ((U, Plain), (I, Plain))
         | ((U, Horn), (I, Plain))
         | ((U, Horn), (A, Plain))
@@ -255,9 +292,11 @@ fn is_valid_2_vowels(
                     coda.is_empty() || matches!(coda, "n" | "ng" | "c")
                 }
             }
+            // Free-marking intermediates: `neu` + `e` -> `nêu`, `cuu` + `w` -> `cưu`
+            ((E, Plain), (U, Plain)) | ((U, Plain), (U, Plain)) => !complete && !has_coda,
             // `ue` plain mid-word waiting for `ee` (`huế`, `tuệ`)
             ((U, Plain), (E, Plain)) => !complete,
-            // `ua` with `t`/`n`? No, `qu` is onset; `uât` is `u`+`â`+`t`, so `u-a-t-a` could happen if user types `ua` then `a`!
+            // `ua` is open (`mua`), but may be `uâ` still waiting for its circumflex (`xuan` + `a`).
             ((U, Plain), (A, Plain)) => !has_coda || (!complete && matches!(coda, "n" | "ng" | "t" | "c")),
             _ => false,
         },

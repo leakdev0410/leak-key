@@ -1,8 +1,11 @@
 use crate::bilingual::{
-    is_always_english_override, is_context_english_ambiguous, is_english_st_word, ContextTracker,
-    TokenGuard,
+    is_english_st_word, is_strong_english_cue, ContextTracker, TokenGuard,
 };
-use crate::phonotactics::{is_stop_coda, is_valid_coda, is_valid_onset_prefix, is_valid_syllable};
+use crate::lexicon::{classify, is_english_double, is_english_homograph, Collision};
+use crate::phonotactics::{
+    is_stop_coda, is_valid_coda, is_valid_onset_prefix, is_valid_syllable,
+    is_valid_unaccented_vn_syllable,
+};
 use crate::vn_chars::{
     ascii_to_base_vowel, compose_d, shape_allowed_for, BaseVowel, InputMethod, Tone, ToneRule,
     VowelShape, VowelSlot,
@@ -51,6 +54,15 @@ struct ReopenInfo {
     active_vi_candidate: Option<String>,
 }
 
+/// An ambiguous word that opened the sentence and was kept Vietnamese for lack of evidence
+/// (`this ` -> `thí `). Fixed up if the very next word proves the sentence is English.
+#[derive(Debug, Clone)]
+struct Revisable {
+    raw: String,
+    screen: String,
+    delim: char,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyOutput {
     PassThrough,
@@ -70,6 +82,7 @@ pub struct Engine {
     active_vi_candidate: Option<String>,
     last_committed: Option<FlipSnapshot>,
     reopen: Option<ReopenInfo>,
+    revisable: Option<Revisable>,
     token_guard: TokenGuard,
     context: ContextTracker,
 
@@ -95,6 +108,7 @@ impl Engine {
             active_vi_candidate: None,
             last_committed: None,
             reopen: None,
+            revisable: None,
             token_guard: TokenGuard::default(),
             context: ContextTracker::default(),
             onset: String::with_capacity(8),
@@ -129,10 +143,17 @@ impl Engine {
         self.clear_syllable();
     }
 
-    /// Resets both current word buffer and sentence/context tracker (Enter, navigation, focus change).
-    pub fn reset_sentence(&mut self) {
+    /// The text around the caret changed in a way the engine did not follow (held key, F-key...):
+    /// forget the current word and anything that relies on the previous one still being there.
+    pub fn interrupt_word(&mut self) {
         self.reset_word();
         self.last_committed = None;
+        self.revisable = None;
+    }
+
+    /// Resets both current word buffer and sentence/context tracker (Enter, navigation, focus change).
+    pub fn reset_sentence(&mut self) {
+        self.interrupt_word();
         self.context.reset();
     }
 
@@ -148,6 +169,7 @@ impl Engine {
 
     pub fn handle_backspace(&mut self) {
         self.last_committed = None;
+        self.revisable = None;
         let reopen = self.reopen.take();
         if self.displayed.is_empty() {
             self.reset_word();
@@ -198,7 +220,9 @@ impl Engine {
             }
         }
 
-        self.displayed = self.render_syllable();
+        // The editor only deletes the last character; it does not move the tone mark. Keep tracking
+        // what is really on screen (`hoàn` -> `hoà`), the next key re-renders it (`hòa`).
+        self.displayed.pop();
         if self.displayed.is_empty() {
             self.reset_word();
             return;
@@ -369,6 +393,7 @@ impl Engine {
     /// Toggles the active word (mid-word) or the most recently committed word (right after
     /// Space/punctuation) between its Vietnamese form and its raw English form (`sẽ` <-> `sex`).
     pub fn flip_last_word(&mut self) -> KeyOutput {
+        self.revisable = None;
         if !self.raw.is_empty() {
             let raw_str: String = self.raw.iter().collect();
             if !self.restored_raw && self.displayed != raw_str {
@@ -440,11 +465,8 @@ impl Engine {
             // longer ends with `<word><delim>`, so the flip snapshot would be stale.
             self.last_committed = None;
             self.reopen = None;
-            if !TokenGuard::is_continuing_symbol(ch) && ch != '.' {
-                if matches!(ch, '\n' | '\r' | '!' | '?' | ';' | ',') {
-                    self.context.reset();
-                }
-            }
+            self.revisable = None;
+            self.context.after_loose_delimiter(ch);
             return KeyOutput::PassThrough;
         }
 
@@ -459,6 +481,7 @@ impl Engine {
         // Continuing symbols (`_`, `/`, `\`, `:`, `@`, `-`) keep us inside a code/URL/path token.
         if !vietnamese_punctuation && TokenGuard::is_continuing_symbol(ch) {
             self.last_committed = None;
+            self.revisable = None;
             let output = if self.transformed && !self.restored_raw {
                 let raw_str: String = self.raw.iter().collect();
                 let mut text = raw_str.clone();
@@ -479,91 +502,192 @@ impl Engine {
             return output;
         }
 
+        self.finish_word(Some(ch))
+    }
+
+    /// Ends the current word right before a key that leaves the text field or submits it (Enter,
+    /// Tab), so the last word gets the same treatment as if Space had been typed. The caller must
+    /// deliver the key itself after applying the returned edit.
+    pub fn commit_before_control_key(&mut self) -> KeyOutput {
+        let out = if self.raw.is_empty() {
+            KeyOutput::PassThrough
+        } else {
+            self.finish_word(None)
+        };
+        self.reset_sentence();
+        out
+    }
+
+    /// Final text of the current word: its Vietnamese form, or the raw keys for English words.
+    fn resolve_word(&self, raw_str: &str, lower_raw: &str) -> String {
+        if !self.config.bilingual_auto_restore || self.token_guard.raw_mode {
+            return self.displayed.clone();
+        }
+        // Telex habit for forcing a literal letter: `thiss` -> `this`, `noww` -> `now`.
+        if self.active_vi_candidate.is_none() && self.displayed.is_ascii() {
+            if let Some(single) = collapse_escaped_key(lower_raw, self.config.method) {
+                // `sooo`, `nooo` are drawn-out words, not escapes.
+                let is_word = if single.ends_with(['a', 'e', 'o']) {
+                    matches!(single, "bee" | "see" | "too" | "tree")
+                } else {
+                    classify(single).is_some() || self.is_personal_english(single)
+                };
+                if is_word && !is_english_double(lower_raw) {
+                    return raw_str[..single.len()].to_string();
+                }
+            }
+        }
+        if self.restored_raw {
+            return self.displayed.clone();
+        }
+        if !self.transformed {
+            return self.displayed.clone();
+        }
+
+        let vietnamese = self.render_syllable();
+        // Complete-syllable validation (catches un-circumflexed `ie`/`uo`/`ye`, open `ă`/`â`,
+        // `q` without `u`, stop coda with `Tone::None`, etc.)
+        let complete = is_valid_syllable(
+            &self.onset,
+            self.d_bar,
+            &self.vowels,
+            &self.coda,
+            self.tone,
+            true,
+        );
+        let english = if !complete && !self.is_unmistakably_vietnamese() {
+            true
+        } else if self.is_personal_vietnamese(lower_raw) {
+            false
+        } else if self.is_personal_english(lower_raw) {
+            true
+        } else if is_english_st_word(lower_raw) {
+            self.config.auto_restore_st_words || self.context.is_english_context()
+        } else {
+            match classify(lower_raw) {
+                Some(Collision::English) => true,
+                Some(Collision::PreferEnglish) => !self.context.is_vietnamese_context(),
+                Some(Collision::PreferVietnamese) => self.context.is_english_context(),
+                Some(Collision::MostlyVietnamese) => self.context.is_strong_english_context(),
+                None => false,
+            }
+        };
+        if english {
+            raw_str.to_string()
+        } else {
+            vietnamese
+        }
+    }
+
+    /// A syllable that only misses its tone mark (`đươc`, `viêt`). English never types these key
+    /// sequences, so showing `dduowc` would help nobody.
+    fn is_unmistakably_vietnamese(&self) -> bool {
+        if self.tone != Tone::None || !is_stop_coda(&self.coda) {
+            return false;
+        }
+        let with_tone = is_valid_syllable(
+            &self.onset,
+            self.d_bar,
+            &self.vowels,
+            &self.coda,
+            Tone::Sac,
+            true,
+        );
+        let marked_nucleus =
+            self.vowels.len() >= 2 && self.vowels.iter().any(|v| v.shape != VowelShape::Plain);
+        with_tone && (self.d_bar || marked_nucleus)
+    }
+
+    fn finish_word(&mut self, delim: Option<char>) -> KeyOutput {
         let raw_str: String = self.raw.iter().collect();
         let lower_raw = raw_str.to_ascii_lowercase();
+        let on_screen = self.displayed.clone();
+        let final_text = self.resolve_word(&raw_str, &lower_raw);
 
-        let mut revert_to_raw = false;
-        let mut was_auto_restored = self.restored_raw;
-
-        if self.config.bilingual_auto_restore && self.transformed && !self.restored_raw {
-            // 1. Complete-syllable validation (catches un-circumflexed `ie`/`uo`/`ye`,
-            //    open `ă`/`â`, `q` without `u`, stop coda with `Tone::None`, etc.)
-            if !is_valid_syllable(
-                &self.onset,
-                self.d_bar,
-                &self.vowels,
-                &self.coda,
-                self.tone,
-                true,
-            ) {
-                revert_to_raw = true;
-            } else if self.is_personal_vietnamese(&lower_raw) {
-                revert_to_raw = false;
-            } else if self.is_personal_english(&lower_raw) {
-                revert_to_raw = true;
-            } else if is_always_english_override(&lower_raw) {
-                revert_to_raw = true;
-            } else if self.config.auto_restore_st_words && is_english_st_word(&lower_raw) {
-                revert_to_raw = true;
-            } else if self.context.is_english_context()
-                && (is_context_english_ambiguous(&lower_raw)
-                    || (!self.config.auto_restore_st_words && is_english_st_word(&lower_raw)))
-            {
-                revert_to_raw = true;
-            }
-        }
-
-        let out = if revert_to_raw {
-            was_auto_restored = true;
-            diff_replace_with_suffix(&self.displayed, &raw_str, Some(ch))
-        } else {
-            KeyOutput::PassThrough
-        };
-
-        let vi_candidate = if !self.restored_raw && self.displayed != raw_str {
-            Some(self.displayed.clone())
-        } else {
+        // Vietnamese form offered by Right Shift when the word ends up as raw keys.
+        let vi_form = if self.restored_raw {
             self.active_vi_candidate.clone()
+        } else if self.transformed {
+            Some(self.render_syllable())
+        } else {
+            None
+        };
+        let shows_vietnamese = self.transformed && !self.restored_raw && final_text != raw_str;
+        let was_auto_restored = self.restored_raw || (self.transformed && !shows_vietnamese);
+
+        self.last_committed = match vi_form {
+            Some(vi_form) if vi_form != raw_str => Some(FlipSnapshot {
+                vi_form,
+                raw_form: raw_str.clone(),
+                currently_raw: !shows_vietnamese,
+                trailing_delim: delim,
+            }),
+            _ => None,
         };
 
-        if let Some(vi_form) = vi_candidate {
-            if vi_form != raw_str {
-                self.last_committed = Some(FlipSnapshot {
-                    vi_form,
-                    raw_form: raw_str.clone(),
-                    currently_raw: revert_to_raw || self.restored_raw,
-                    trailing_delim: Some(ch),
-                });
-            } else {
-                self.last_committed = None;
+        let previous = self.revisable.take();
+        let is_opening_guess = shows_vietnamese
+            && !self.context.vietnamese_seen()
+            && matches!(classify(&lower_raw), Some(c) if c != Collision::English)
+            && !self.is_personal_vietnamese(&lower_raw);
+        // `this guy`: a homograph is enough after `this`, `thí` is hardly ever used on its own.
+        let after_this =
+            matches!(&previous, Some(prev) if prev.raw.eq_ignore_ascii_case("this"));
+        let word_is_english = !shows_vietnamese
+            && (was_auto_restored
+                || is_strong_english_cue(&lower_raw)
+                || (after_this && is_english_homograph(&lower_raw))
+                || !is_valid_unaccented_vn_syllable(&lower_raw));
+
+        let mut out = match (&previous, word_is_english) {
+            // `This ` was shown as `Thí `, then `is` follows: the sentence is English after all.
+            // Other words need a grammar word as proof (`mã code`, `cả team` are normal Vietnamese).
+            (Some(prev), true)
+                if is_strong_english_cue(&prev.raw.to_ascii_lowercase())
+                    || (is_strong_english_cue(&lower_raw)
+                        && !is_valid_unaccented_vn_syllable(&lower_raw)) =>
+            {
+                self.context.reset();
+                self.context
+                    .record_word(&prev.raw.to_ascii_lowercase(), true, false);
+                diff_replace_with_suffix(
+                    &format!("{}{}{}", prev.screen, prev.delim, on_screen),
+                    &format!("{}{}{}", prev.raw, prev.delim, final_text),
+                    delim,
+                )
             }
-        } else {
-            self.last_committed = None;
+            _ if final_text != on_screen => {
+                diff_replace_with_suffix(&on_screen, &final_text, delim)
+            }
+            _ => KeyOutput::PassThrough,
+        };
+        if delim.is_none() && matches!(&out, KeyOutput::Replace { backspaces: 0, text } if text.is_empty()) {
+            out = KeyOutput::PassThrough;
         }
 
-        let committed_vietnamese_diacritic = self.transformed && !revert_to_raw && !self.restored_raw;
-        self.context.record_word(
-            &lower_raw,
-            was_auto_restored,
-            committed_vietnamese_diacritic,
-        );
-
-        if matches!(ch, '\n' | '\r' | '!' | '?' | ';') {
-            self.context.reset();
+        if let (true, Some(delim @ (' ' | '.'))) = (is_opening_guess, delim) {
+            self.revisable = Some(Revisable {
+                raw: raw_str.clone(),
+                screen: final_text.clone(),
+                delim,
+            });
         }
 
-        let reopen = if self.token_guard.raw_mode {
+        self.context
+            .record_word(&lower_raw, was_auto_restored, shows_vietnamese);
+        if let Some(ch) = delim {
+            self.context.after_word_delimiter(ch);
+        }
+
+        let reopen = if self.token_guard.raw_mode || (self.restored_raw && final_text != raw_str) {
             None
         } else {
+            let became_raw = !self.restored_raw && self.transformed && !shows_vietnamese;
             Some(ReopenInfo {
                 raw: self.raw.clone(),
-                screen: if revert_to_raw {
-                    raw_str.clone()
-                } else {
-                    self.displayed.clone()
-                },
-                restored_raw: revert_to_raw || self.restored_raw,
-                active_vi_candidate: if revert_to_raw {
+                screen: final_text,
+                restored_raw: became_raw || self.restored_raw,
+                active_vi_candidate: if became_raw {
                     None
                 } else {
                     self.active_vi_candidate.clone()
@@ -614,6 +738,10 @@ impl Engine {
             }
         }
 
+        if let Some(out) = self.try_price_suffix(ch) {
+            return out;
+        }
+
         if self.token_guard.observe_char(ch, is_first) || self.restored_raw {
             let raw_str: String = self.raw.iter().collect();
             self.displayed = raw_str.clone();
@@ -646,9 +774,25 @@ impl Engine {
 
         if !applied_or_literal {
             // Incompatible key broke Vietnamese syllable structure.
+            if !(allow_bilingual && self.config.bilingual_auto_restore) {
+                // Vietnamese-only mode never falls back to the raw keys: undo what this key undid
+                // (`ass` -> `as`) or add it literally, then leave the rest of the word alone.
+                let mut text = self.render_syllable();
+                if text.chars().count() <= prev_displayed.chars().count() {
+                    text.push(ch);
+                }
+                self.raw = text.chars().collect();
+                self.displayed = text;
+                self.restored_raw = true;
+                self.transformed = false;
+                if self.displayed == format!("{prev_displayed}{ch}") {
+                    return KeyOutput::PassThrough;
+                }
+                return diff_replace(&prev_displayed, &self.displayed);
+            }
             let raw_str: String = self.raw.iter().collect();
             self.displayed = raw_str.clone();
-            if allow_bilingual && self.config.bilingual_auto_restore {
+            {
                 self.restored_raw = true;
                 let was_transformed = self.transformed;
                 self.transformed = false;
@@ -731,6 +875,64 @@ impl Engine {
         }
     }
 
+    /// `5000dd` -> `5000đ` (VNI: `5000d9`). Telex digits are otherwise plain text.
+    fn try_price_suffix(&mut self, ch: char) -> Option<KeyOutput> {
+        let marker = if self.config.method == InputMethod::Vni {
+            '9'
+        } else {
+            'd'
+        };
+        let n = self.raw.len();
+        if ch.to_ascii_lowercase() != marker
+            || n < 3
+            || !self.raw[n - 2].eq_ignore_ascii_case(&'d')
+            || !self.raw[..n - 2].iter().all(char::is_ascii_digit)
+        {
+            return None;
+        }
+        let d = compose_d(true, self.raw[n - 2].is_ascii_uppercase());
+        self.raw.truncate(n - 2);
+        self.raw.push(d);
+        self.displayed = self.raw.iter().collect();
+        self.token_guard.raw_mode = true;
+        self.restored_raw = true;
+        Some(KeyOutput::Replace {
+            backspaces: 1,
+            text: d.to_string(),
+        })
+    }
+
+    fn is_partial_valid(&self) -> bool {
+        is_valid_syllable(
+            &self.onset,
+            self.d_bar,
+            &self.vowels,
+            &self.coda,
+            self.tone,
+            false,
+        )
+    }
+
+    /// `ua` and `uu` take the horn on the first `u` (`chuaw` -> `chưa`, `cuuw` -> `cưu`);
+    /// `uă` and `uư` do not exist in Vietnamese.
+    fn try_horn_leading_u(&mut self) -> Option<bool> {
+        if self.vowels.len() != 2
+            || !self.coda.is_empty()
+            || self.vowels[0].base != BaseVowel::U
+            || !matches!(self.vowels[1].base, BaseVowel::A | BaseVowel::U)
+            || self.vowels[1].shape != VowelShape::Plain
+        {
+            return None;
+        }
+        let was_plain = self.vowels[0].shape == VowelShape::Plain;
+        self.vowels[0].shape = if was_plain {
+            VowelShape::Horn
+        } else {
+            VowelShape::Plain
+        };
+        Some(was_plain)
+    }
+
     fn apply_key(&mut self, lower: char, is_upper: bool) -> bool {
         match self.config.method {
             InputMethod::SimpleTelex => self.apply_telex_key(lower, is_upper, true),
@@ -786,6 +988,16 @@ impl Engine {
                 let current_shape = self.vowels[idx].shape;
                 if current_shape == VowelShape::Plain {
                     self.vowels[idx].shape = VowelShape::Circumflex;
+                    if self.coda.is_empty() && self.vowels.len() == 2 && !self.is_partial_valid() {
+                        // `ngoe` + `o` is `ngoeo`, not `ngôe`.
+                        self.vowels[idx].shape = VowelShape::Plain;
+                        self.vowels.push(VowelSlot::new(target_base, VowelShape::Plain, is_upper));
+                        if self.is_partial_valid() {
+                            return true;
+                        }
+                        self.vowels.pop();
+                        self.vowels[idx].shape = VowelShape::Circumflex;
+                    }
                     return true;
                 } else if current_shape == VowelShape::Circumflex {
                     // Double circumflex key undoes circumflex and appends literal (e.g. `aaa` -> `aa`)
@@ -943,6 +1155,10 @@ impl Engine {
             }
         }
 
+        if let Some(applied) = self.try_horn_leading_u() {
+            return applied;
+        }
+
         // Check `o` or `u` for horn, or `a` for breve (`ă`)
         for i in (0..self.vowels.len()).rev() {
             match self.vowels[i].base {
@@ -1036,6 +1252,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some(applied) = self.try_horn_leading_u() {
+            return applied;
         }
         for i in (0..self.vowels.len()).rev() {
             if matches!(self.vowels[i].base, BaseVowel::O | BaseVowel::U) {
@@ -1246,6 +1465,19 @@ fn telex_tone_key(lower: char) -> Option<Tone> {
     }
 }
 
+/// `this` for `thiss`, `now` for `noww`: the word without its doubled Telex key.
+fn collapse_escaped_key(lower_raw: &str, method: InputMethod) -> Option<&str> {
+    let b = lower_raw.as_bytes();
+    let n = b.len();
+    if method == InputMethod::Vni || n < 3 || b[n - 1] != b[n - 2] {
+        return None;
+    }
+    let is_vowel_key = matches!(b[n - 1], b'a' | b'e' | b'o');
+    let is_escape = matches!(b[n - 1], b's' | b'f' | b'r' | b'x' | b'j' | b'w')
+        || (is_vowel_key && b[n - 3] == b[n - 1]);
+    is_escape.then(|| &lower_raw[..n - 1])
+}
+
 fn diff_replace(old: &str, new: &str) -> KeyOutput {
     diff_replace_with_suffix(old, new, None)
 }
@@ -1273,5 +1505,62 @@ fn diff_replace_with_suffix(old: &str, new: &str, suffix: Option<char>) -> KeyOu
         KeyOutput::PassThrough
     } else {
         KeyOutput::Replace { backspaces, text }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(screen: &mut String, out: KeyOutput, typed: Option<char>) {
+        match out {
+            KeyOutput::PassThrough => screen.extend(typed),
+            KeyOutput::Replace { backspaces, text } => {
+                for _ in 0..backspaces {
+                    assert!(screen.pop().is_some(), "deleted past the start of the text");
+                }
+                screen.push_str(&text);
+            }
+        }
+    }
+
+    /// Whatever is typed, deleted or flipped, the engine must know exactly what is on screen;
+    /// otherwise its next edit eats or leaves behind characters.
+    #[test]
+    fn engine_never_loses_track_of_the_screen() {
+        const KEYS: &[u8] = b"aaaeeeooouuuiiywwddsfrxjzcghnntmpklvbqDATO  .,-'5169\x08\x08\x08\x08\x01";
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for round in 0..12_000u32 {
+            let mut eng = Engine::new(EngineConfig {
+                method: [InputMethod::SimpleTelex, InputMethod::Telex, InputMethod::Vni]
+                    [round as usize % 3],
+                tone_rule: [ToneRule::Modern, ToneRule::Classic][round as usize / 3 % 2],
+                bilingual_auto_restore: round / 6 % 3 != 0,
+                ..EngineConfig::default()
+            });
+            let mut screen = String::new();
+            let mut log = String::new();
+            for _ in 0..30 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let key = KEYS[(seed >> 20) as usize % KEYS.len()] as char;
+                log.push(key);
+                match key {
+                    '\x08' => {
+                        eng.handle_backspace();
+                        screen.pop();
+                    }
+                    '\x01' => apply(&mut screen, eng.flip_last_word(), None),
+                    _ => apply(&mut screen, eng.process_char(key), Some(key)),
+                }
+                assert!(
+                    screen.ends_with(&eng.displayed),
+                    "{log:?}: screen {screen:?}, engine {:?}",
+                    eng.displayed
+                );
+            }
+            apply(&mut screen, eng.commit_before_control_key(), None);
+        }
     }
 }

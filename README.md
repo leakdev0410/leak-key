@@ -14,6 +14,9 @@ Bộ gõ tiếng Việt **song ngữ không cần chuyển chế độ**, **khô
 
 3. **Song ngữ thông minh (4 tầng Vietnamese-First):**
    - Mặc định dùng **Simple Telex** (chữ `w` đứng một mình không biến thành `ư`, giúp gõ `world`, `window`, `with`, `work` không bị nháy chữ). Hỗ trợ thêm **Telex** truyền thống và **VNI**.
+   - **Bỏ dấu tự do:** phím dấu gõ ngay sau nguyên âm hay ở cuối từ đều được (`chuwa`/`chuaw` → `chưa`, `xuaan`/`xuana` → `xuân`, `ddeeuf`/`ddeuef` → `đều`).
+   - **Nhận diện theo từ:** khoảng 1.200 từ mà phím Telex trùng với tiếng Anh được xếp sẵn theo mức độ phổ biến: luôn là tiếng Anh (`of`, `here`, `more`, `room`, `things`), tiếng Anh trừ khi đang trong câu Việt (`now`, `as`/`á`), tiếng Việt trừ khi đang trong câu Anh (`max`/`mã`), và gần như luôn là tiếng Việt (`sex`/`sẽ`, `car`/`cả` — vẫn đúng sau từ mượn: `team sẽ làm`, `app cả nhà dùng`).
+   - **Tự sửa từ mở đầu:** `This ` hiện là `Thí `, nhưng gõ tiếp `is` thì cả hai thành `This is`.
    - **Không làm hỏng tiếng Việt:** Từ trùng mặt chữ (`sẽ`/`sex`, `thí`/`this`, `cả`/`car`, `mã`/`max`, `tô`/`too`, `mĩ`/`mix`, `bõ`/`box`, `ú`/`us`) mặc định ưu tiên tiếng Việt; phân biệt từ tiếng Việt không dấu (`xe`, `ngon`, `xanh`, `trong`) với từ tiếng Anh (`bug`, `git`, `safe`, `deploy`) để chỉ chuyển về tiếng Anh khi đứng trong ngữ cảnh tiếng Anh.
    - Bảo vệ token code/URL/đường dẫn (`https://...`, `C:\Users\...`, `snake_case`, `camelCase`) và hỗ trợ danh sách ngoại lệ cá nhân (`always_vietnamese` / `always_english`).
 
@@ -31,6 +34,10 @@ Bộ gõ tiếng Việt **song ngữ không cần chuyển chế độ**, **khô
 - Token chưa có dấu (`https://...`, `C:\...`, `rust-lang`, `user_name`, `a@b.com`) và mọi từ đứng sát `_`, `/`, `\`, `@` được giữ nguyên chữ ASCII.
 - Một số từ tiếng Anh ngắn đứng đầu câu và sát `-` (ví dụ `max-width`) có thể bị đổi thành `mã-width`. Nhấn `Right Shift` để lật lại.
 - `Right Shift` chỉ lật được từ vừa gõ xong cùng dấu cách hoặc dấu câu ngay sau nó. Gõ thêm ký tự phân cách thì không lật nữa.
+
+- Viết tắt và giá tiền: `ddc` → `đc`, `DDHQG` → `ĐHQG`, `5000dd` → `5000đ`. `DDR`, `DDL`, `DDS`, `DDP` và `dd/mm` giữ nguyên.
+- Gõ đôi phím dấu để lấy chữ tiếng Anh: `thiss` → `this`, `carr` → `car`.
+- `Enter` và `Tab` chốt từ cuối giống dấu cách, nên tin nhắn kết thúc bằng `of` hay `user` không bị gửi đi thành `ò`, `uẻ`.
 
 ## Cấu hình
 
@@ -61,7 +68,8 @@ Tổng khoảng 1,7 µs mỗi phím. **Chưa đo:** độ trễ hệ điều hà
 ## Giới hạn đã biết
 
 - Với bố cục bàn phím không phải US, phím ra ký tự không phải ASCII (ví dụ `é` trên AZERTY) không đi qua bộ gõ.
-- Khi bật "sửa autocomplete", mỗi lần viết lại chữ có chèn rồi xóa một ký tự U+202F. Nếu ô nhập đã đầy giới hạn độ dài, ký tự này không chèn được và có thể mất một ký tự thật. Tắt bằng `fix_autocomplete = false`.
+- Từ tiếng Anh có thể hiện dấu trong lúc đang gõ (`user` → `uẻ`) và chỉ trở lại đúng khi gõ xong từ. Nếu gửi tin bằng cách bấm chuột thì từ cuối chưa được chốt.
+- Khi bật "sửa autocomplete" (chỉ dùng cho trình duyệt, Excel và app lạ; Word, terminal, Discord, Zalo, Telegram, Slack, Notepad, Notion, Obsidian được bỏ qua), mỗi lần viết lại chữ có chèn rồi xóa một ký tự U+202F. Nếu ô nhập đã đầy giới hạn độ dài, ký tự này không chèn được và có thể mất một ký tự thật. Tắt bằng `fix_autocomplete = false`.
 - Nếu Windows tự gỡ hook vì xử lý quá lâu, app chỉ gắn lại hook khi bạn chuyển app hoặc đổi màn hình.
 - `config.toml` có lỗi cú pháp thì app dùng cấu hình mặc định và giữ bản gốc ở `config.toml.bak`.
 - Bản build chưa ký số nên có thể bị SmartScreen hoặc antivirus cảnh báo.

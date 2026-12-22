@@ -12,7 +12,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, SendInput, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ADD, VK_DECIMAL, VK_DIVIDE, VK_MULTIPLY, VK_SUBTRACT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9,
     VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN,
@@ -22,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
     PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -205,6 +206,9 @@ fn sync_engine_config(state: &AppState) {
     }
 }
 
+/// The fix only matters where the app itself appends a selected suggestion after the caret
+/// (browser address bars, Excel cells). Elsewhere the extra insert + delete on every accented key
+/// just makes the text jitter, so terminals, Word and chat/note apps skip it.
 fn should_use_autocomplete_fix(exe: &str) -> bool {
     !matches!(
         exe,
@@ -219,6 +223,14 @@ fn should_use_autocomplete_fix(exe: &str) -> bool {
             | "putty.exe"
             | "winword.exe"
             | "powerpnt.exe"
+            | "code.exe"
+            | "discord.exe"
+            | "notepad.exe"
+            | "notion.exe"
+            | "obsidian.exe"
+            | "slack.exe"
+            | "telegram.exe"
+            | "zalo.exe"
     )
 }
 
@@ -276,7 +288,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let output = ENGINE.with(|e| e.borrow_mut().flip_last_word());
                 record_elapsed(start_qpc);
                 if let KeyOutput::Replace { backspaces, text } = output {
-                    send_replacement(backspaces, &text);
+                    send_replacement(backspaces, &text, None);
                 }
             }
         }
@@ -318,6 +330,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
         return CallNextHookEx(0, code, wparam, lparam);
     }
 
+    // Enter / Tab submit or leave the field: finish the last word first (`of` must not be sent as
+    // `ò`), then replay the key so it arrives after the correction.
+    if matches!(vk_u16, VK_RETURN | VK_TAB) && !is_repeat {
+        let output = ENGINE.with(|e| e.borrow_mut().commit_before_control_key());
+        record_elapsed(start_qpc);
+        if let KeyOutput::Replace { backspaces, text } = output {
+            let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+            send_replacement(backspaces, &text, Some((vk_u16, kb.scanCode as u16, extended)));
+            return 1;
+        }
+        return CallNextHookEx(0, code, wparam, lparam);
+    }
+
     // Navigation / sentence boundary keys
     if matches!(
         vk_u16,
@@ -341,7 +366,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // Held-key auto-repeat for letters/space -> reset syllable and pass through.
     if is_repeat {
-        ENGINE.with(|e| e.borrow_mut().reset_word());
+        ENGINE.with(|e| e.borrow_mut().interrupt_word());
         record_elapsed(start_qpc);
         return CallNextHookEx(0, code, wparam, lparam);
     }
@@ -352,7 +377,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let Some(ch) = translate_key(vk_u16, kb.scanCode, shift, caps) else {
         // Non-character key (Shift, CapsLock, F1-F12, etc.): ignore modifier keys themselves.
         if !is_modifier_vk(vk_u16) {
-            ENGINE.with(|e| e.borrow_mut().reset_word());
+            ENGINE.with(|e| e.borrow_mut().interrupt_word());
         }
         record_elapsed(start_qpc);
         return CallNextHookEx(0, code, wparam, lparam);
@@ -364,7 +389,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
     match output {
         KeyOutput::PassThrough => CallNextHookEx(0, code, wparam, lparam),
         KeyOutput::Replace { backspaces, text } => {
-            send_replacement(backspaces, &text);
+            send_replacement(backspaces, &text, None);
             1 // Swallow original keystroke
         }
     }
@@ -382,7 +407,9 @@ fn record_elapsed(start_qpc: i64) {
     }
 }
 
-unsafe fn send_replacement(backspaces: usize, text: &str) {
+/// Deletes `backspaces` characters, types `text`, then optionally replays a control key given as
+/// `(virtual key, scan code, extended)`.
+unsafe fn send_replacement(backspaces: usize, text: &str, then_key: Option<(u16, u16, bool)>) {
     let use_autocomplete_fix =
         backspaces > 0 && USE_AUTOCOMPLETE_FIX.load(Ordering::Acquire);
     let extra_empty = usize::from(use_autocomplete_fix);
@@ -404,6 +431,17 @@ unsafe fn send_replacement(backspaces: usize, text: &str) {
     for unit in text.encode_utf16() {
         inputs.push(make_unicode_input(unit, false));
         inputs.push(make_unicode_input(unit, true));
+    }
+
+    if let Some((vk, scan, extended)) = then_key {
+        for key_up in [false, true] {
+            let mut input = make_vk_input(vk, key_up);
+            input.Anonymous.ki.wScan = scan;
+            if extended {
+                input.Anonymous.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            inputs.push(input);
+        }
     }
 
     if !inputs.is_empty() {
@@ -522,6 +560,18 @@ fn vk_to_ascii(vk: u16, shift: bool, caps: bool) -> Option<char> {
 
     if vk == VK_SPACE {
         return Some(' ');
+    }
+
+    // Numpad * + - . /
+    if let Some(ch) = match vk {
+        VK_MULTIPLY => Some('*'),
+        VK_ADD => Some('+'),
+        VK_SUBTRACT => Some('-'),
+        VK_DECIMAL => Some('.'),
+        VK_DIVIDE => Some('/'),
+        _ => None,
+    } {
+        return Some(ch);
     }
 
     let ch = match vk {
