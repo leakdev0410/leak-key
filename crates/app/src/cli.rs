@@ -121,6 +121,14 @@ fn run_bench() {
             "dduwowngf ddi hoaf binhf thuyr khoer nguowif tuowi",
             "đường đi hòa bình thủy khỏe người tươi",
         ),
+        (
+            "team sex lamf, chuaw cos ai dduaw link ",
+            "team sẽ làm, chưa có ai đưa link ",
+        ),
+        (
+            "This is how you turn off more of those things ",
+            "This is how you turn off more of those things ",
+        ),
     ];
 
     // 1. Accuracy check across entire corpus

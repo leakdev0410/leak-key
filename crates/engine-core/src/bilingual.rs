@@ -1,3 +1,4 @@
+use crate::lexicon::is_english_homograph;
 use crate::phonotactics::is_valid_unaccented_vn_syllable;
 
 /// Guard for non-Vietnamese tokens such as code identifiers (`camelCase`, `snake_case`),
@@ -41,23 +42,78 @@ impl TokenGuard {
     }
 }
 
-/// Tracks whether recent committed words indicate an English phrase/clause.
+/// How the current sentence reads so far, judged from the words already committed.
 #[derive(Debug, Clone, Default)]
 pub struct ContextTracker {
-    english_streak: u8,
+    /// 0 = no English evidence next to the caret, 1 = one English-looking word (often just a
+    /// loanword: `team`, `server`), 2 = an English function word or several English words in a row.
+    english: u8,
+    vietnamese_seen: bool,
+    english_words: u8,
+    after_apostrophe: bool,
+    after_full_stop: bool,
 }
 
 impl ContextTracker {
     pub fn reset(&mut self) {
-        self.english_streak = 0;
+        *self = Self::default();
     }
 
     pub fn is_english_context(&self) -> bool {
-        self.english_streak > 0
+        self.english > 0
+    }
+
+    pub fn is_strong_english_context(&self) -> bool {
+        self.english >= 2
+    }
+
+    /// The word before the caret belongs to a Vietnamese passage.
+    pub fn is_vietnamese_context(&self) -> bool {
+        self.vietnamese_seen && self.english == 0
+    }
+
+    pub fn vietnamese_seen(&self) -> bool {
+        self.vietnamese_seen
     }
 
     pub fn force_english(&mut self) {
-        self.english_streak = 2;
+        self.english = 2;
+    }
+
+    /// Called for a delimiter that directly follows a word.
+    pub fn after_word_delimiter(&mut self, ch: char) {
+        self.after_apostrophe = ch == '\'';
+        self.after_full_stop = ch == '.';
+        if matches!(ch, '!' | '?' | ';') {
+            self.end_sentence();
+        }
+    }
+
+    /// Called for a delimiter that does not directly follow a word.
+    pub fn after_loose_delimiter(&mut self, ch: char) {
+        self.after_apostrophe = false;
+        // `done. ` ends a sentence, `config.toml` does not.
+        let ended = ch == ' ' && self.after_full_stop;
+        self.after_full_stop = false;
+        if ended || matches!(ch, '!' | '?' | ';') {
+            self.end_sentence();
+        } else if matches!(ch, '\n' | '\r' | ',') {
+            self.reset();
+        }
+    }
+
+    /// Someone writing purely in English keeps doing so in the next sentence.
+    fn end_sentence(&mut self) {
+        let english = if !self.vietnamese_seen && self.english_words >= 3 {
+            2
+        } else {
+            0
+        };
+        self.reset();
+        self.english = english;
+        if english > 0 {
+            self.english_words = 3;
+        }
     }
 
     pub fn record_word(
@@ -66,40 +122,52 @@ impl ContextTracker {
         was_auto_restored_english: bool,
         committed_vietnamese_diacritic: bool,
     ) {
-        // Any word that legitimately kept Vietnamese diacritics/đ ends an English clause.
-        if committed_vietnamese_diacritic {
-            self.english_streak = 0;
+        // `don't`, `it's`, `you're`: the tail says nothing about the language.
+        let is_contraction_tail = std::mem::take(&mut self.after_apostrophe)
+            && matches!(lower_raw, "d" | "ll" | "m" | "re" | "s" | "t" | "ve");
+        self.after_full_stop = false;
+        if is_contraction_tail {
             return;
         }
 
-        if was_auto_restored_english || is_strong_english_cue(lower_raw) {
-            self.english_streak = 2;
+        // Any word that legitimately kept Vietnamese diacritics/đ ends an English clause.
+        if committed_vietnamese_diacritic {
+            self.english = 0;
+            self.english_words = 0;
+            self.vietnamese_seen = true;
+            return;
+        }
+
+        if is_strong_english_cue(lower_raw) {
+            self.english = 2;
+            self.english_words = self.english_words.saturating_add(1);
             return;
         }
 
         // Preserve English context across single-letter math/code variables (e.g. `const var x = max;`).
         if lower_raw.len() == 1 {
-            self.english_streak = self.english_streak.saturating_sub(1);
+            self.english = self.english.saturating_sub(1);
             return;
         }
 
-        // Words that cannot be valid unaccented Vietnamese syllables (`bug`, `git`, `safe`, `code`, `game`)
-        // establish English context; valid unaccented Vietnamese syllables (`xe`, `trong`, `ngon`, `xanh`)
-        // reset English context so subsequent Vietnamese words like `ô tô` or `cả` stay Vietnamese.
-        if !is_valid_unaccented_vn_syllable(lower_raw) {
-            self.english_streak = 2;
+        let is_vn_syllable = is_valid_unaccented_vn_syllable(lower_raw);
+        if was_auto_restored_english || !is_vn_syllable || is_weak_english_cue(lower_raw) {
+            self.english = (self.english + 1).min(2);
+            self.english_words = self.english_words.saturating_add(1);
+        } else if is_english_homograph(lower_raw) {
+            // `can`, `do`, `go`, `to`... fit both languages: they continue an all-English
+            // sentence, but go back to Vietnamese as soon as the sentence has Vietnamese in it.
+            if self.vietnamese_seen {
+                self.english = 0;
+            }
         } else {
-            self.english_streak = 0;
+            // `trong`, `anh`, `ngon`... only make sense in Vietnamese.
+            self.english = 0;
+            self.english_words = 0;
+            self.vietnamese_seen = true;
         }
     }
 }
-
-/// Ultra-safe English words whose Telex transformation is NOT a normal standalone Vietnamese word.
-/// Ambiguous words (`sex`/`sẽ`, `this`/`thí`, `car`/`cả`, `max`/`mã`, `too`/`tô`, `box`/`bõ`,
-/// `mix`/`mĩ`, `us`/`ú`) are intentionally NOT here — they live in `CONTEXT_ENGLISH_AMBIGUOUS`.
-const ALWAYS_ENGLISH_OVERRIDE: &[&str] = &[
-    "dad", "did", "does", "goes", "her", "is", "or", "see", "war", "wax",
-];
 
 /// Common English `-st` words vs Vietnamese `-ts` typing (`ruts`->`rút`, `tets`->`tét`, `nets`->`nét`).
 /// Controlled by `EngineConfig::auto_restore_st_words`.
@@ -108,48 +176,33 @@ const ENGLISH_ST_WORDS: &[&str] = &[
     "most", "must", "nest", "post", "rest", "rust", "test", "vast", "vest", "west",
 ];
 
-/// Words that are valid Vietnamese with diacritics AND common English words.
-/// Kept Vietnamese by default; restored to English only when `ContextTracker::is_english_context()`.
-const CONTEXT_ENGLISH_AMBIGUOUS: &[&str] = &[
-    "as", "bar", "boot", "box", "car", "for", "has", "his", "max", "mix", "root", "sex", "six",
-    "tar", "tax", "this", "too", "tree", "us", "var", "was",
-];
-
-/// Unambiguously English function/tech words (with collisions like `a`, `an`, `be`, `can`, `do`,
-/// `go`, `he`, `i`, `in`, `may`, `me`, `no`, `on`, `so`, `to` removed).
-/// Kept strictly sorted for `binary_search`.
+/// English grammar words nobody drops into a Vietnamese sentence on their own: one of these is
+/// enough to call the passage English (`const` earns its place the same way). Kept strictly sorted for `binary_search`.
 const STRONG_ENGLISH_CUES: &[&str] = &[
-    "about", "add", "after", "all", "and", "any", "are", "async", "at", "await", "because",
-    "before", "big", "build", "but", "by", "cargo", "check", "class", "code", "commit", "const",
-    "could", "create", "data", "def", "delete", "dev", "did", "docker", "does", "done", "else",
-    "enum", "error", "export", "false", "file", "find", "fix", "fn", "for", "from", "function",
-    "get", "git", "good", "had", "have", "hello", "help", "here", "hi", "how", "if", "impl",
-    "import", "into", "is", "it", "its", "just", "keep", "let", "like", "linux", "list", "local",
-    "log", "main", "make", "many", "match", "merge", "more", "most", "much", "must", "my", "need",
-    "new", "not", "now", "npm", "null", "of", "off", "ok", "only", "open", "or", "other", "our",
-    "out", "over", "package", "ping", "please", "pub", "pull", "push", "read", "repo", "return",
-    "run", "rust", "same", "save", "see", "send", "server", "set", "she", "should", "show",
-    "some", "start", "state", "static", "stop", "struct", "test", "than", "that", "the", "their",
-    "them", "then", "there", "these", "they", "this", "those", "true", "try", "type", "under",
-    "up", "update", "use", "user", "using", "value", "very", "want", "was", "we", "were", "what",
-    "when", "where", "which", "while", "who", "why", "will", "windows", "with", "work", "world",
-    "would", "write", "you", "your",
+    "about", "after", "all", "and", "any", "are", "at", "because", "before", "but", "by",
+    "const", "could", "did", "does", "else", "for", "from", "had", "has", "have", "here", "his", "how",
+    "if", "into", "is", "it", "its", "let", "like", "many", "more", "most", "much", "must", "my",
+    "need", "not", "now", "of", "only", "or", "other", "our", "out", "over", "please", "safe",
+    "same", "see", "she", "should", "some", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "under", "very", "want", "was", "we", "were",
+    "what", "when", "where", "which", "while", "who", "why", "will", "with", "would", "you",
+    "your",
 ];
 
-pub fn is_always_english_override(lower_raw: &str) -> bool {
-    ALWAYS_ENGLISH_OVERRIDE.binary_search(&lower_raw).is_ok()
-}
+/// English words that look like unaccented Vietnamese syllables but point to English/code.
+/// Weak: Vietnamese speakers also borrow them.
+const WEAK_ENGLISH_CUES: &[&str] = &["hi", "main", "run"];
 
 pub fn is_english_st_word(lower_raw: &str) -> bool {
     ENGLISH_ST_WORDS.binary_search(&lower_raw).is_ok()
 }
 
-pub fn is_context_english_ambiguous(lower_raw: &str) -> bool {
-    CONTEXT_ENGLISH_AMBIGUOUS.binary_search(&lower_raw).is_ok()
-}
-
 pub fn is_strong_english_cue(lower_raw: &str) -> bool {
     STRONG_ENGLISH_CUES.binary_search(&lower_raw).is_ok()
+}
+
+fn is_weak_english_cue(lower_raw: &str) -> bool {
+    WEAK_ENGLISH_CUES.binary_search(&lower_raw).is_ok()
 }
 
 #[cfg(test)]
@@ -169,9 +222,8 @@ mod tests {
 
     #[test]
     fn static_word_lists_are_strictly_sorted() {
-        assert_strictly_sorted(ALWAYS_ENGLISH_OVERRIDE, "ALWAYS_ENGLISH_OVERRIDE");
         assert_strictly_sorted(ENGLISH_ST_WORDS, "ENGLISH_ST_WORDS");
-        assert_strictly_sorted(CONTEXT_ENGLISH_AMBIGUOUS, "CONTEXT_ENGLISH_AMBIGUOUS");
+        assert_strictly_sorted(WEAK_ENGLISH_CUES, "WEAK_ENGLISH_CUES");
         assert_strictly_sorted(STRONG_ENGLISH_CUES, "STRONG_ENGLISH_CUES");
     }
 }

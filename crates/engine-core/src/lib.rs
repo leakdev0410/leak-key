@@ -1,4 +1,5 @@
 pub mod bilingual;
+pub mod lexicon;
 pub mod phonotactics;
 pub mod telex;
 pub mod vn_chars;
@@ -398,5 +399,132 @@ mod tests {
         // Still raw when the remaining text is genuinely not Vietnamese.
         assert_eq!(eval(InputMethod::SimpleTelex, "windows\x08s"), "windows");
         assert_eq!(eval(InputMethod::SimpleTelex, "tieengsa\x08s"), eval(InputMethod::SimpleTelex, "tieengss"));
+    }
+
+    #[test]
+    fn free_marking_accepts_shape_key_after_the_whole_vowel() {
+        let st = InputMethod::SimpleTelex;
+        assert_eq!(
+            eval(st, "chuaw dduaw muaw nuawx giuawx cuawr cuuws luuw xuana tuanaf neues keue "),
+            "chưa đưa mưa nữa giữa cửa cứu lưu xuân tuần nếu kêu "
+        );
+        assert_eq!(eval(InputMethod::Telex, "chuaw cuuws "), "chưa cứu ");
+        assert_eq!(eval(InputMethod::Vni, "chua7 cuu71 xuan6 "), "chưa cứu xuân ");
+        assert_eq!(eval(st, "ngoeof ngoawfn ngoeof "), "ngoèo ngoằn ngoèo ");
+        // `ua` + coda and `qu` are unaffected.
+        assert_eq!(eval(st, "quawng quaan xuaats "), "quăng quân xuất ");
+    }
+
+    #[test]
+    fn abbreviations_place_names_and_prices() {
+        let st = InputMethod::SimpleTelex;
+        assert_eq!(eval(st, "ddc ddt DDH DDHQG "), "đc đt ĐH ĐHQG ");
+        assert_eq!(eval(st, "DDR DDL add dd/mm/yyyy "), "DDR DDL add dd/mm/yyyy ");
+        assert_eq!(
+            eval(st, "DDawsk Lawsk Hoongf Koong hawks "),
+            "Đắk Lắk Hồng Kông hawks "
+        );
+        assert_eq!(eval(st, "gias 5000dd, 100.000dd "), "giá 5000đ, 100.000đ ");
+        assert_eq!(eval(InputMethod::Vni, "5000d9 "), "5000đ ");
+        // Missing the tone mark only: keep what is clearly Vietnamese.
+        assert_eq!(eval(st, "dduowc vieet "), "đươc viêt ");
+    }
+
+    #[test]
+    fn plain_english_stays_english() {
+        for text in [
+            "now I know how to do it ",
+            "the end of the day ",
+            "more of those things are here ",
+            "what can this do ",
+            "This is my house. This guy is here ",
+            "I don't know how it's done, you're here now ",
+            "I like it very much. This car is his ",
+        ] {
+            assert_eq!(eval(InputMethod::SimpleTelex, text), text);
+            assert_eq!(eval(InputMethod::Telex, text), text);
+        }
+    }
+
+    #[test]
+    fn loanwords_do_not_turn_vietnamese_into_english() {
+        let st = InputMethod::SimpleTelex;
+        assert_eq!(
+            eval(st, "team sex lamf, app car nhaf dungf "),
+            "team sẽ làm, app cả nhà dùng "
+        );
+        assert_eq!(eval(st, "server sex restart "), "server sẽ restart ");
+        assert_eq!(eval(st, "sao as, anh as "), "sao á, anh á ");
+        assert_eq!(eval(st, "xong done. Car nhaf ddi "), "xong done. Cả nhà đi ");
+        assert_eq!(eval(st, "max code "), "mã code ");
+    }
+
+    #[test]
+    fn opening_guess_is_fixed_only_right_after_it() {
+        let mut eng = Engine::new(EngineConfig::default());
+        assert_eq!(eng.process_str("This i"), "Thí i");
+        let _ = eng.process_char('s');
+        assert_eq!(
+            eng.process_char(' '),
+            KeyOutput::Replace {
+                backspaces: 3,
+                text: "is is ".to_string()
+            }
+        );
+        // The caret may have moved, or the user chose the Vietnamese form: leave the text alone.
+        let mut eng = Engine::new(EngineConfig::default());
+        let _ = eng.process_str("this ");
+        eng.interrupt_word();
+        assert_eq!(eng.process_str("are "), "are ");
+        assert_eq!(eval(InputMethod::SimpleTelex, "this sinh "), "thí sinh ");
+    }
+
+    #[test]
+    fn doubled_key_escapes_to_the_english_word() {
+        let st = InputMethod::SimpleTelex;
+        assert_eq!(eval(st, "thiss carr maxx tooo "), "this car max too ");
+        assert_eq!(eval(st, "off miss boss less sooo "), "off miss boss less sooo ");
+    }
+
+    #[test]
+    fn enter_finishes_the_last_word_like_space() {
+        let commit = |keys: &str| {
+            let mut eng = Engine::new(EngineConfig::default());
+            let _ = eng.process_str(keys);
+            eng.commit_before_control_key()
+        };
+        assert_eq!(
+            commit("the end of"),
+            KeyOutput::Replace {
+                backspaces: 1,
+                text: "of".to_string()
+            }
+        );
+        assert_eq!(
+            commit("user"),
+            KeyOutput::Replace {
+                backspaces: 2,
+                text: "user".to_string()
+            }
+        );
+        assert_eq!(commit("vieetj"), KeyOutput::PassThrough);
+        assert_eq!(commit("hello"), KeyOutput::PassThrough);
+        assert_eq!(commit(""), KeyOutput::PassThrough);
+    }
+
+    #[test]
+    fn vietnamese_only_mode_double_key_undoes_the_mark() {
+        let mut eng = Engine::new(EngineConfig {
+            bilingual_auto_restore: false,
+            ..EngineConfig::default()
+        });
+        assert_eq!(eng.process_str("ass aaa ddd vieetjj "), "as aa dd viêtj ");
+    }
+
+    #[test]
+    fn tone_moves_back_after_deleting_the_coda() {
+        let st = InputMethod::SimpleTelex;
+        assert_eq!(eval(st, "hoanf\x08 "), "hòa ");
+        assert_eq!(eval(st, "hoanf\x08ng "), "hoàng ");
     }
 }
